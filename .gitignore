@@ -9,3 +9,6 @@ config.json
 debug-*.log
 .cursor/
 *.egg-info/
+*.json.bak
+rust/target/
+rust/dist/

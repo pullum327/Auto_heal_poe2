@@ -1,15 +1,52 @@
-name: Build Windows Release
+name: Build & Publish Windows Release
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build:
+  build-rust:
+    name: Build Rust Single-File EXE
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Run Rust unit tests
+        run: cargo test --verbose
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Rust release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\POE2_AutoFlask.exe dist\POE2_AutoFlask.exe
+          Compress-Archive -Path dist\POE2_AutoFlask.exe -DestinationPath dist\POE2_AutoFlask-Rust-Windows.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-release
+          path: |
+            rust/dist/POE2_AutoFlask.exe
+            rust/dist/POE2_AutoFlask-Rust-Windows.zip
+
+  build-python:
+    name: Build Python Edition
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,15 +60,38 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
+      - name: Run Python unit tests
+        run: python -m unittest discover -s tests -v
+
       - name: Build with PyInstaller
         run: pyinstaller poe2_auto_flask.spec --noconfirm
 
       - name: Create ZIP
+        shell: pwsh
         run: |
-          Compress-Archive -Path dist\POE2_AutoFlask\* -DestinationPath dist\POE2_AutoFlask-Windows.zip
+          Compress-Archive -Path dist\POE2_AutoFlask\* -DestinationPath dist\POE2_AutoFlask-Python-Windows.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-release
+          path: dist/POE2_AutoFlask-Python-Windows.zip
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-rust, build-python]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/POE2_AutoFlask-Windows.zip
+          files: |
+            release-assets/POE2_AutoFlask.exe
+            release-assets/POE2_AutoFlask-Rust-Windows.zip
+            release-assets/POE2_AutoFlask-Python-Windows.zip
           generate_release_notes: true

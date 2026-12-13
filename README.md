@@ -11,7 +11,14 @@
 
 ## 下載（一般使用者）
 
-到 [GitHub Releases](https://github.com/pullum327/Auto_heal_poe2/releases) 下載 **`POE2_AutoFlask-Windows.zip`**，解壓後執行 `POE2_AutoFlask.exe`，無需安裝 Python。
+到 [GitHub Releases](https://github.com/pullum327/Auto_heal_poe2/releases) 下載：
+
+- **Rust 單檔版（推薦，約 4.8 MB、免安裝、極低記憶體）**：直接下載 `POE2_AutoFlask.exe` 或 `POE2_AutoFlask-Rust-Windows.zip` 即可執行。
+  - 暗黑毛玻璃 HUD（Dark Glassmorphism）＋ **精簡膠囊模式（Mini HUD）**＋ **系統列（System Tray）最小化**
+  - **一鍵自動定位球體**＋ **POE2 視窗相對比例座標**（拖動視窗或換解析度免重校）
+  - **垂直窄帶逐列色彩曲線差分偵測**（避開左上反光、外圈護盾、雕像與浮水印）
+  - 支援直接拖曳進度條調整觸發門檻、獨立補血/補魔冷卻、前景視窗保護（防止 Alt+Tab 誤按）與組合熱鍵
+- **Python 備用版**：`POE2_AutoFlask-Python-Windows.zip`（解壓執行）
 
 ## 環境需求
 
@@ -25,7 +32,7 @@
 ## 安裝（開發用）
 
 ```bash
-cd test0
+cd Auto_heal_poe2
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
@@ -40,7 +47,7 @@ pip install -r requirements.txt
 方式二：命令列
 
 ```powershell
-cd test0
+cd Auto_heal_poe2
 .venv\Scripts\activate
 python main.py
 ```
@@ -74,7 +81,7 @@ python -m venv .venv
 
 1. 在城鎮將門檻調高（如 90%），確認會自動按鍵。
 2. 調回實戰值（約 35–50%）。
-3. Alt+Tab 離開遊戲，確認顯示「偵測異常」且**不會**連續按鍵。
+3. Alt+Tab 離開遊戲，確認浮層顯示「等待進入 POE2 視窗」（或關閉前景限制時的「偵測異常」）且**不會**連續按鍵。
 
 ## 疑難排解
 

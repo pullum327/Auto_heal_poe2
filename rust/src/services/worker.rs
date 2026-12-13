@@ -1,0 +1,307 @@
+//! 背景輪詢執行緒：動態追蹤 POE2 視窗比例座標、窄帶剖面差分偵測與自動補瓶。
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::config::{AppConfig, ScreenRect};
+use crate::core::capture::WinScreenCapture;
+use crate::core::keyboard_sender::press_key;
+use crate::core::orb_detector::{relative_to_rect, OrbDetector, OrbType};
+use crate::core::potion_controller::PotionController;
+use crate::core::window_focus::{
+    find_game_client_rect, foreground_game_client_rect, is_game_window_active,
+};
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkerStatus {
+    pub hp: Option<f64>,
+    pub mp: Option<f64>,
+    pub blocked: bool,
+    pub game_active: bool,
+    pub message: String,
+    pub last_heal_fire: Option<Instant>,
+    pub last_mana_fire: Option<Instant>,
+}
+
+/// 依已啟用功能組合狀態訊息；回傳 (訊息, 是否阻擋觸發)。
+pub fn build_status(
+    cfg: &AppConfig,
+    life_calibrated: bool,
+    life_anomaly: bool,
+    mana_calibrated: bool,
+    mana_anomaly: bool,
+    game_active: bool,
+) -> (String, bool) {
+    if !game_active && (cfg.heal_enabled || cfg.mana_enabled) {
+        return ("等待進入 POE2 視窗".to_string(), true);
+    }
+
+    let mut parts: Vec<&'static str> = Vec::new();
+    if cfg.heal_enabled && !life_calibrated {
+        parts.push("請定位生命球");
+    }
+    if cfg.mana_enabled && !mana_calibrated {
+        parts.push("請定位魔力球");
+    }
+    if cfg.heal_enabled && life_calibrated && life_anomaly {
+        parts.push("生命球偵測異常");
+    }
+    if cfg.mana_enabled && mana_calibrated && mana_anomaly {
+        parts.push("魔力球偵測異常");
+    }
+
+    let blocked = !parts.is_empty();
+    (parts.join(" · "), blocked)
+}
+
+fn resolve_orb_rect(
+    orb_type: OrbType,
+    cfg: &AppConfig,
+    game_client_rect: Option<ScreenRect>,
+) -> Option<ScreenRect> {
+    let (rel, abs) = match orb_type {
+        OrbType::Life => (cfg.life_orb_rel, cfg.life_orb_rect),
+        OrbType::Mana => (cfg.mana_orb_rel, cfg.mana_orb_rect),
+    };
+    if let (Some(r), Some(client)) = (rel, game_client_rect) {
+        return Some(relative_to_rect(orb_type, r, client));
+    }
+    abs
+}
+
+pub struct PotionWorker {
+    config: Arc<Mutex<AppConfig>>,
+    config_ver: Arc<AtomicU64>,
+    status: Arc<Mutex<WorkerStatus>>,
+    stop_flag: Arc<AtomicBool>,
+    wake_pair: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl PotionWorker {
+    pub fn start(
+        initial_config: AppConfig,
+        repaint_cb: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let config = Arc::new(Mutex::new(initial_config));
+        let config_ver = Arc::new(AtomicU64::new(1));
+        let status = Arc::new(Mutex::new(WorkerStatus::default()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let wake_pair = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let cfg_clone = Arc::clone(&config);
+        let ver_clone = Arc::clone(&config_ver);
+        let status_clone = Arc::clone(&status);
+        let stop_clone = Arc::clone(&stop_flag);
+        let wake_clone = Arc::clone(&wake_pair);
+
+        let handle = thread::spawn(move || {
+            let mut capture = WinScreenCapture::new();
+            let mut life = OrbDetector::new(OrbType::Life);
+            let mut mana = OrbDetector::new(OrbType::Mana);
+            let mut heal_ctrl = PotionController::new(45.0, 1.0);
+            let mut mana_ctrl = PotionController::new(45.0, 1.0);
+            let mut applied_ver = 0u64;
+            let mut cached_cfg = AppConfig::default();
+            let mut last_heal_fire: Option<Instant> = None;
+            let mut last_mana_fire: Option<Instant> = None;
+
+            while !stop_clone.load(Ordering::Relaxed) {
+                let loop_start = Instant::now();
+
+                let cur_ver = ver_clone.load(Ordering::Acquire);
+                if cur_ver != applied_ver {
+                    if let Ok(g) = cfg_clone.lock() {
+                        cached_cfg = g.clone();
+                        applied_ver = cur_ver;
+                    } else {
+                        break;
+                    }
+                    life.set_reference_hsv(cached_cfg.life_reference_hsv);
+                    mana.set_reference_hsv(cached_cfg.mana_reference_hsv);
+                    life.set_profile_rgb(cached_cfg.life_profile_rgb.clone());
+                    mana.set_profile_rgb(cached_cfg.mana_profile_rgb.clone());
+                    life.set_moving_average_window(cached_cfg.moving_average_window);
+                    mana.set_moving_average_window(cached_cfg.moving_average_window);
+                    heal_ctrl.update_settings(
+                        cached_cfg.heal_threshold as f64,
+                        cached_cfg.heal_cooldown,
+                    );
+                    mana_ctrl.update_settings(
+                        cached_cfg.mana_threshold as f64,
+                        cached_cfg.mana_cooldown,
+                    );
+                }
+
+                let (game_active, game_client_rect) = if cached_cfg.require_game_focus {
+                    let fg_rect = foreground_game_client_rect();
+                    let active = fg_rect.is_some() || is_game_window_active();
+                    (active, fg_rect)
+                } else {
+                    (true, find_game_client_rect())
+                };
+
+                // 動態依 POE2 視窗位置與解析度解析球體座標（視窗移動/縮放自動跟隨）
+                let life_rect = resolve_orb_rect(OrbType::Life, &cached_cfg, game_client_rect);
+                let mana_rect = resolve_orb_rect(OrbType::Mana, &cached_cfg, game_client_rect);
+                life.set_rect(life_rect);
+                mana.set_rect(mana_rect);
+
+                let new_status = if !game_active {
+                    let (msg, blocked) = build_status(
+                        &cached_cfg,
+                        life.is_calibrated(),
+                        life.anomaly_detected(),
+                        mana.is_calibrated(),
+                        mana.anomaly_detected(),
+                        false,
+                    );
+                    WorkerStatus {
+                        hp: None,
+                        mp: None,
+                        blocked,
+                        game_active: false,
+                        message: msg,
+                        last_heal_fire,
+                        last_mana_fire,
+                    }
+                } else {
+                    let hp = life.read_fill_percent(&mut capture);
+                    let mp = mana.read_fill_percent(&mut capture);
+                    let (msg, blocked) = build_status(
+                        &cached_cfg,
+                        life.is_calibrated(),
+                        life.anomaly_detected(),
+                        mana.is_calibrated(),
+                        mana.anomaly_detected(),
+                        true,
+                    );
+
+                    let heal_ready = cached_cfg.master_enabled
+                        && cached_cfg.heal_enabled
+                        && life.is_calibrated()
+                        && !life.anomaly_detected();
+                    let mana_ready = cached_cfg.master_enabled
+                        && cached_cfg.mana_enabled
+                        && mana.is_calibrated()
+                        && !mana.anomaly_detected();
+
+                    if heal_ready {
+                        if let Some(hp_val) = hp {
+                            if heal_ctrl.should_fire(hp_val) && press_key(&cached_cfg.heal_key) {
+                                last_heal_fire = Some(Instant::now());
+                            }
+                        }
+                    }
+
+                    if mana_ready {
+                        if let Some(mp_val) = mp {
+                            if mana_ctrl.should_fire(mp_val) && press_key(&cached_cfg.mana_key) {
+                                last_mana_fire = Some(Instant::now());
+                            }
+                        }
+                    }
+
+                    WorkerStatus {
+                        hp,
+                        mp,
+                        blocked,
+                        game_active: true,
+                        message: msg,
+                        last_heal_fire,
+                        last_mana_fire,
+                    }
+                };
+
+                if let Ok(mut st) = status_clone.lock() {
+                    *st = new_status;
+                }
+                (repaint_cb)();
+
+                let interval = Duration::from_millis(cached_cfg.poll_interval_ms.clamp(30, 500));
+                let elapsed = loop_start.elapsed();
+                let wait = interval
+                    .saturating_sub(elapsed)
+                    .max(Duration::from_millis(5));
+
+                let (lock, cvar) = &*wake_clone;
+                if let Ok(mut woken) = lock.lock() {
+                    if !*woken && !stop_clone.load(Ordering::Relaxed) {
+                        let _ = cvar.wait_timeout(woken, wait);
+                    } else {
+                        *woken = false;
+                    }
+                }
+            }
+        });
+
+        Self {
+            config,
+            config_ver,
+            status,
+            stop_flag,
+            wake_pair,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn apply_config(&self, cfg: &AppConfig) {
+        if let Ok(mut guard) = self.config.lock() {
+            *guard = cfg.clone();
+        }
+        self.config_ver.fetch_add(1, Ordering::Release);
+        let (lock, cvar) = &*self.wake_pair;
+        if let Ok(mut woken) = lock.lock() {
+            *woken = true;
+            cvar.notify_one();
+        }
+    }
+
+    pub fn latest_status(&self) -> WorkerStatus {
+        self.status.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        let (lock, cvar) = &*self.wake_pair;
+        if let Ok(mut woken) = lock.lock() {
+            *woken = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PotionWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_status_waiting_for_game() {
+        let cfg = AppConfig::default();
+        let (msg, blocked) = build_status(&cfg, true, false, true, false, false);
+        assert!(msg.contains("POE2"));
+        assert!(blocked);
+    }
+
+    #[test]
+    fn test_build_status_heal_only_calibration() {
+        let mut cfg = AppConfig::default();
+        cfg.heal_enabled = true;
+        cfg.mana_enabled = false;
+        let (msg, blocked) = build_status(&cfg, false, false, false, false, true);
+        assert!(msg.contains("生命球"));
+        assert!(!msg.contains("魔力球"));
+        assert!(blocked);
+    }
+}

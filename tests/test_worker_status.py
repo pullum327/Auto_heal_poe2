@@ -1,9 +1,9 @@
-"""worker 狀態訊息組合測試。"""
+"""worker 狀態訊息與執行緒安全設定測試。"""
 
 import unittest
 from unittest.mock import MagicMock
 
-from services.worker import _build_status
+from services.worker import PotionWorker, _build_status
 
 
 class TestBuildStatus(unittest.TestCase):
@@ -30,6 +30,29 @@ class TestBuildStatus(unittest.TestCase):
         self.assertIn("生命球偵測異常", msg)
         self.assertNotIn("魔力球偵測異常", msg)
         self.assertTrue(blocked)
+
+    def test_inactive_game_window_blocks_with_waiting_message(self) -> None:
+        cfg = {"heal_enabled": True, "mana_enabled": True}
+        life = self._mock_detector(True, False)
+        mana = self._mock_detector(True, False)
+        msg, blocked = _build_status(cfg, life, mana, game_active=False)
+        self.assertIn("POE2", msg)
+        self.assertTrue(blocked)
+
+    def test_worker_applies_independent_cooldowns(self) -> None:
+        worker = PotionWorker()
+        worker.apply_config(
+            {
+                "heal_threshold": 55,
+                "mana_threshold": 30,
+                "heal_cooldown": 0.65,
+                "mana_cooldown": 1.85,
+            }
+        )
+        self.assertAlmostEqual(worker._heal_ctrl.cooldown, 0.65)
+        self.assertAlmostEqual(worker._mana_ctrl.cooldown, 1.85)
+        self.assertAlmostEqual(worker._heal_ctrl.threshold, 55.0)
+        self.assertAlmostEqual(worker._mana_ctrl.threshold, 30.0)
 
 
 if __name__ == "__main__":

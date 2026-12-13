@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import sys
+import tempfile
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 def app_dir() -> Path:
@@ -24,8 +29,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "heal_threshold": 45,
     "mana_threshold": 45,
     "potion_cooldown": 1.0,
+    "heal_cooldown": 1.0,
+    "mana_cooldown": 1.0,
     "poll_interval_ms": 80,
     "moving_average_window": 5,
+    "require_game_focus": True,
     "hotkey_heal_toggle": "f6",
     "hotkey_mana_toggle": "f7",
     "hotkey_master_toggle": "f8",
@@ -46,35 +54,92 @@ def default_config() -> dict[str, Any]:
     return deepcopy(DEFAULT_CONFIG)
 
 
-def load_config() -> dict[str, Any]:
-    if not CONFIG_PATH.exists():
-        cfg = default_config()
-        save_config(cfg)
-        return cfg
-    with CONFIG_PATH.open(encoding="utf-8") as f:
-        data = json.load(f)
+def _migrate_config(raw: dict[str, Any]) -> dict[str, Any]:
     merged = default_config()
-    merged.update(data)
+    merged.update(raw)
     merged.pop("heal_hysteresis", None)
     merged.pop("mana_hysteresis", None)
+
+    legacy_cd = raw.get("potion_cooldown")
+    if legacy_cd is not None:
+        if "heal_cooldown" not in raw:
+            merged["heal_cooldown"] = float(legacy_cd)
+        if "mana_cooldown" not in raw:
+            merged["mana_cooldown"] = float(legacy_cd)
     return merged
 
 
-def save_config(config: dict[str, Any]) -> None:
+def load_config(path: Path | None = None) -> dict[str, Any]:
+    cfg_path = path or CONFIG_PATH
+    if not cfg_path.exists():
+        cfg = default_config()
+        save_config(cfg, path=cfg_path)
+        return cfg
+
+    try:
+        with cfg_path.open(encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("config root must be a JSON object")
+    except (json.JSONDecodeError, OSError, ValueError) as exc:
+        logger.warning("設定檔讀取失敗，將還原預設值: %s", exc)
+        backup = cfg_path.with_suffix(".json.bak")
+        try:
+            if cfg_path.exists():
+                os.replace(cfg_path, backup)
+        except OSError:
+            pass
+        cfg = default_config()
+        save_config(cfg, path=cfg_path)
+        return cfg
+
+    return _migrate_config(data)
+
+
+def save_config(config: dict[str, Any], path: Path | None = None) -> bool:
+    cfg_path = path or CONFIG_PATH
     data = dict(config)
     data.pop("heal_hysteresis", None)
     data.pop("mana_hysteresis", None)
-    with CONFIG_PATH.open("w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+
+    tmp_path: Path | None = None
+    try:
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(cfg_path.parent),
+            prefix=f".{cfg_path.stem}_",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, cfg_path)
+        return True
+    except OSError as exc:
+        logger.error("無法儲存設定檔 %s: %s", cfg_path, exc)
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
 
 
 def rect_from_config(value: list[int] | None) -> tuple[int, int, int, int] | None:
     if not value or len(value) != 4:
         return None
-    return tuple(value)
+    try:
+        x, y, w, h = (int(v) for v in value)
+    except (TypeError, ValueError):
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    return (x, y, w, h)
 
 
 def rect_to_config(rect: tuple[int, int, int, int] | None) -> list[int] | None:
     if rect is None:
         return None
-    return list(rect)
+    return [int(v) for v in rect]

@@ -5,26 +5,38 @@ from PyInstaller.utils.hooks import collect_all
 
 block_cipher = None
 
-pyqt_datas, pyqt_binaries, pyqt_hidden = collect_all("PyQt6")
 mss_datas, mss_binaries, mss_hidden = collect_all("mss")
 
 a = Analysis(
     ["main.py"],
     pathex=[],
-    binaries=pyqt_binaries + mss_binaries,
-    datas=pyqt_datas + mss_datas,
+    binaries=mss_binaries,
+    datas=mss_datas,
     hiddenimports=[
         "pynput.keyboard._win32",
         "pynput.mouse._win32",
         "pydirectinput",
         "numpy",
     ]
-    + pyqt_hidden
     + mss_hidden,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        "PIL",
+        "PyQt6.QtWebEngineCore",
+        "PyQt6.QtWebEngineWidgets",
+        "PyQt6.QtMultimedia",
+        "PyQt6.QtMultimediaWidgets",
+        "PyQt6.Qt3DCore",
+        "PyQt6.QtQuick",
+        "PyQt6.QtQml",
+        "PyQt6.QtSql",
+        "PyQt6.QtNetwork",
+        "PyQt6.QtBluetooth",
+        "PyQt6.QtPositioning",
+        "PyQt6.QtSensors",
+    ],
     cipher=block_cipher,
     noarchive=False,
 )
