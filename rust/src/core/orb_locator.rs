@@ -91,15 +91,23 @@ pub fn locate_orb_in_region(
     }
 
     // 取正方形外接框（略微外擴 4% 貼合球體玻璃邊界）
+    // 若球體上方因高光或微幅扣血導致垂直投影偏短（span_h < span_w * 0.94），
+    // 以球體底部 y1 為基準往上展開直徑，避免框體向下偏移而裁掉球頂並錄入底部黑背景。
     let span_w = (x1 - x0 + 1) as f64;
     let span_h = (y1 - y0 + 1) as f64;
     let diameter = (span_w.max(span_h) * 1.04).round() as i32;
     let cx = ((x0 + x1) as f64 * 0.5).round() as i32;
-    let cy = ((y0 + y1) as f64 * 0.5).round() as i32;
     let half = diameter / 2;
 
+    let raw_local_y = if span_h < span_w * 0.94 {
+        (y1 as f64 + diameter as f64 * 0.02 - diameter as f64).round() as i32
+    } else {
+        let cy = ((y0 + y1) as f64 * 0.5).round() as i32;
+        cy - half
+    };
+
     let local_x = (cx - half).clamp(0, (w as i32 - 10).max(0));
-    let local_y = (cy - half).clamp(0, (h as i32 - 10).max(0));
+    let local_y = raw_local_y.clamp(0, (h as i32 - 10).max(0));
     let local_w = diameter.min(w as i32 - local_x).max(16);
     let local_h = diameter.min(h as i32 - local_y).max(16);
 
@@ -234,5 +242,52 @@ mod tests {
         assert!((found_cy - (780 + 190)).abs() <= 6, "found_cy={found_cy}");
         assert!(located.rect[2] >= 140 && located.rect[2] <= 175);
         assert_eq!(located.profile_rgb.len(), 48);
+    }
+
+    #[test]
+    fn test_auto_locator_stays_centered_with_top_specular_glare() {
+        let w = 300u32;
+        let h = 300u32;
+        let mut img = RgbImage {
+            width: w,
+            height: h,
+            data: vec![20u8; (w * h * 3) as usize],
+        };
+        let cx = 100.0f64;
+        let cy = 190.0f64;
+        let r = 76.0f64;
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f64 - cx;
+                let dy = y as f64 - cy;
+                if dx * dx + dy * dy <= r * r {
+                    let rgb = if (y as f64) < cy - r * 0.40 {
+                        [205, 145, 145]
+                    } else {
+                        [175, 28, 25]
+                    };
+                    img.set_pixel(x, y, rgb);
+                }
+            }
+        }
+
+        let client = [0, 0, 1920, 1080];
+        let located = locate_orb_in_region(&img, 0, 780, OrbType::Life, client).unwrap();
+        let found_cy = located.rect[1] + located.rect[3] / 2;
+        let bg_samples = located
+            .profile_rgb
+            .iter()
+            .filter(|&&p| p == [20, 20, 20])
+            .count();
+
+        assert!(
+            (found_cy - (780 + 190)).abs() <= 6,
+            "orb center shifted too far: found_cy={found_cy}, expected={}",
+            780 + 190
+        );
+        assert_eq!(
+            bg_samples, 0,
+            "profile_rgb captured {bg_samples}/48 dark background samples"
+        );
     }
 }

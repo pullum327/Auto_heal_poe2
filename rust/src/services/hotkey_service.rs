@@ -1,7 +1,7 @@
 //! 原生 Win32 RegisterHotKey 全域熱鍵服務（免鍵盤 Hook、0% 閒置 CPU、支援修飾組合鍵）。
 
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::core::keyboard_sender::key_name_to_vk;
@@ -24,20 +24,52 @@ pub const MOD_CTRL_BIT: u32 = 0x0002;
 pub const MOD_SHIFT_BIT: u32 = 0x0004;
 pub const MOD_NOREPEAT_BIT: u32 = 0x4000;
 
-/// 解析熱鍵字串（例如 "f6", "ctrl+f7", "alt+shift+1"）。
+/// 解析熱鍵字串（例如 "f6", "ctrl+f7", "alt+shift+1", "+", "ctrl++"）。
 pub fn parse_hotkey(spec: &str) -> Option<ParsedHotkey> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut tokens: Vec<String> = Vec::new();
+    if trimmed == "+" {
+        tokens.push("+".to_string());
+    } else if let Some(prefix) = trimmed.strip_suffix("++") {
+        if prefix.trim().is_empty() {
+            return None;
+        }
+        for part in prefix.split('+') {
+            let p = part.trim().to_ascii_lowercase();
+            if p.is_empty() {
+                return None;
+            }
+            tokens.push(p);
+        }
+        tokens.push("+".to_string());
+    } else {
+        for part in trimmed.split('+') {
+            let p = part.trim().to_ascii_lowercase();
+            if p.is_empty() {
+                return None;
+            }
+            tokens.push(p);
+        }
+    }
+
     let mut modifiers = MOD_NOREPEAT_BIT;
     let mut vk: Option<u32> = None;
 
-    for raw in spec.to_ascii_lowercase().replace('+', " ").split_whitespace() {
-        match raw {
+    for tok in tokens {
+        match tok.as_str() {
             "ctrl" | "control" => modifiers |= MOD_CTRL_BIT,
             "alt" => modifiers |= MOD_ALT_BIT,
             "shift" => modifiers |= MOD_SHIFT_BIT,
             other => {
-                if let Some(code) = key_name_to_vk(other) {
-                    vk = Some(code as u32);
+                if vk.is_some() {
+                    return None;
                 }
+                let code = key_name_to_vk(other)?;
+                vk = Some(code as u32);
             }
         }
     }
@@ -52,11 +84,19 @@ pub struct HotkeyBindings {
     pub master: String,
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+struct HotkeyThreadSlot {
+    tid: Option<u32>,
+    stop_requested: bool,
+    exited: bool,
+}
+
 pub struct HotkeyService {
     current: HotkeyBindings,
     shared_bindings: Arc<Mutex<HotkeyBindings>>,
     #[cfg(windows)]
-    thread_id: Arc<Mutex<Option<u32>>>,
+    thread_slot: Arc<(Mutex<HotkeyThreadSlot>, Condvar)>,
     handle: Option<JoinHandle<()>>,
     rx: Receiver<HotkeyAction>,
 }
@@ -73,14 +113,14 @@ impl HotkeyService {
         let shared_bindings = Arc::new(Mutex::new(bindings.clone()));
 
         #[cfg(windows)]
-        let thread_id = Arc::new(Mutex::new(None));
+        let thread_slot = Arc::new((Mutex::new(HotkeyThreadSlot::default()), Condvar::new()));
 
         #[cfg(windows)]
         let handle = {
             let shared_b = Arc::clone(&shared_bindings);
-            let tid_slot = Arc::clone(&thread_id);
+            let slot_arc = Arc::clone(&thread_slot);
             Some(thread::spawn(move || {
-                win_hotkey_loop(shared_b, tid_slot, tx, repaint_cb);
+                win_hotkey_loop(shared_b, slot_arc, tx, repaint_cb);
             }))
         };
 
@@ -94,7 +134,7 @@ impl HotkeyService {
             current: bindings,
             shared_bindings,
             #[cfg(windows)]
-            thread_id,
+            thread_slot,
             handle,
             rx,
         }
@@ -110,15 +150,18 @@ impl HotkeyService {
             *guard = bindings;
         }
         #[cfg(windows)]
-        if let Ok(guard) = self.thread_id.lock() {
-            if let Some(tid) = *guard {
-                unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
-                        tid,
-                        WM_APP_REBIND,
-                        0,
-                        0,
-                    );
+        {
+            let (lock, _) = &*self.thread_slot;
+            if let Ok(guard) = lock.lock() {
+                if let Some(tid) = guard.tid {
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                            tid,
+                            WM_APP_REBIND,
+                            0,
+                            0,
+                        );
+                    }
                 }
             }
         }
@@ -134,8 +177,21 @@ impl HotkeyService {
 
     pub fn stop(&mut self) {
         #[cfg(windows)]
-        if let Ok(guard) = self.thread_id.lock() {
-            if let Some(tid) = *guard {
+        {
+            let (lock, cvar) = &*self.thread_slot;
+            let tid_to_quit = if let Ok(mut guard) = lock.lock() {
+                guard.stop_requested = true;
+                while guard.tid.is_none() && !guard.exited {
+                    guard = match cvar.wait(guard) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+                guard.tid
+            } else {
+                None
+            };
+            if let Some(tid) = tid_to_quit {
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
                         tid,
@@ -161,7 +217,7 @@ impl Drop for HotkeyService {
 #[cfg(windows)]
 fn win_hotkey_loop(
     shared_bindings: Arc<Mutex<HotkeyBindings>>,
-    tid_slot: Arc<Mutex<Option<u32>>>,
+    thread_slot: Arc<(Mutex<HotkeyThreadSlot>, Condvar)>,
     tx: Sender<HotkeyAction>,
     repaint_cb: Arc<dyn Fn() + Send + Sync>,
 ) {
@@ -205,40 +261,59 @@ fn win_hotkey_loop(
         PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE);
 
         let tid = GetCurrentThreadId();
-        if let Ok(mut slot) = tid_slot.lock() {
-            *slot = Some(tid);
-        }
-
-        if let Ok(b) = shared_bindings.lock() {
-            register_all(&b);
-        }
-
-        loop {
-            let ret = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
-            if ret <= 0 {
-                break;
+        let (lock, cvar) = &*thread_slot;
+        let should_run = if let Ok(mut slot) = lock.lock() {
+            if slot.stop_requested {
+                slot.exited = true;
+                cvar.notify_all();
+                false
+            } else {
+                slot.tid = Some(tid);
+                cvar.notify_all();
+                true
             }
-            if msg.message == WM_APP_REBIND {
-                if let Ok(b) = shared_bindings.lock() {
-                    register_all(&b);
+        } else {
+            false
+        };
+
+        if should_run {
+            if let Ok(b) = shared_bindings.lock() {
+                register_all(&b);
+            }
+
+            loop {
+                let ret = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
+                if ret <= 0 {
+                    break;
                 }
-            } else if msg.message == WM_HOTKEY {
-                let action = match msg.wParam as i32 {
-                    ID_HEAL => Some(HotkeyAction::ToggleHeal),
-                    ID_MANA => Some(HotkeyAction::ToggleMana),
-                    ID_MASTER => Some(HotkeyAction::ToggleMaster),
-                    _ => None,
-                };
-                if let Some(act) = action {
-                    let _ = tx.send(act);
-                    (repaint_cb)();
+                if msg.message == WM_APP_REBIND {
+                    if let Ok(b) = shared_bindings.lock() {
+                        register_all(&b);
+                    }
+                } else if msg.message == WM_HOTKEY {
+                    let action = match msg.wParam as i32 {
+                        ID_HEAL => Some(HotkeyAction::ToggleHeal),
+                        ID_MANA => Some(HotkeyAction::ToggleMana),
+                        ID_MASTER => Some(HotkeyAction::ToggleMaster),
+                        _ => None,
+                    };
+                    if let Some(act) = action {
+                        let _ = tx.send(act);
+                        (repaint_cb)();
+                    }
                 }
             }
+
+            UnregisterHotKey(ptr::null_mut(), ID_HEAL);
+            UnregisterHotKey(ptr::null_mut(), ID_MANA);
+            UnregisterHotKey(ptr::null_mut(), ID_MASTER);
         }
 
-        UnregisterHotKey(ptr::null_mut(), ID_HEAL);
-        UnregisterHotKey(ptr::null_mut(), ID_MANA);
-        UnregisterHotKey(ptr::null_mut(), ID_MASTER);
+        if let Ok(mut slot) = lock.lock() {
+            slot.tid = None;
+            slot.exited = true;
+            cvar.notify_all();
+        }
     }
 }
 
@@ -257,6 +332,46 @@ mod tests {
         assert_eq!(
             combo.modifiers,
             MOD_NOREPEAT_BIT | MOD_CTRL_BIT | MOD_SHIFT_BIT
+        );
+    }
+
+    #[test]
+    fn test_parse_hotkey_supports_plus_and_rejects_malformed() {
+        let plus = parse_hotkey("+").expect("'+' should parse to VK_OEM_PLUS");
+        assert_eq!(plus.vk, 0xBB);
+        assert_eq!(plus.modifiers, MOD_NOREPEAT_BIT);
+
+        let ctrl_plus = parse_hotkey("ctrl++").expect("'ctrl++' should parse to Ctrl+VK_OEM_PLUS");
+        assert_eq!(ctrl_plus.vk, 0xBB);
+        assert_eq!(ctrl_plus.modifiers, MOD_NOREPEAT_BIT | MOD_CTRL_BIT);
+
+        assert_eq!(parse_hotkey("win+f6"), None);
+        assert_eq!(parse_hotkey("ctrl+bogus+f6"), None);
+        assert_eq!(parse_hotkey("ctrl+f6+f7"), None);
+        assert_eq!(parse_hotkey("ctrl+"), None);
+    }
+
+    #[test]
+    fn test_hotkey_service_immediate_stop_does_not_deadlock() {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let noop: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            for _ in 0..5 {
+                let mut svc = HotkeyService::start(
+                    HotkeyBindings {
+                        heal: "f6".to_string(),
+                        mana: "f7".to_string(),
+                        master: "f8".to_string(),
+                    },
+                    Arc::clone(&noop),
+                );
+                svc.stop();
+            }
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+            "HotkeyService::stop deadlocked on immediate start/stop"
         );
     }
 }

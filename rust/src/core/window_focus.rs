@@ -8,23 +8,45 @@ const DEFAULT_GAME_PROCESSES: &[&str] = &[
     "pathofexilesteam.exe",
     "pathofexile_x64steam.exe",
     "pathofexile2.exe",
+    "pathofexile2_x64.exe",
     "pathofexile2steam.exe",
+    "pathofexile2_x64steam.exe",
 ];
 
-const DEFAULT_GAME_TITLE_KEYWORDS: &[&str] = &["path of exile"];
+const EXACT_GAME_TITLES: &[&str] = &["path of exile", "path of exile 2"];
+
+const KNOWN_NON_GAME_PROCESSES: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "discord.exe",
+    "notepad.exe",
+    "notepad++.exe",
+    "code.exe",
+    "explorer.exe",
+    "windowsterminal.exe",
+    "powershell.exe",
+    "cmd.exe",
+    "obs64.exe",
+    "poe2_autoflask.exe",
+];
 
 /// 純函式比對視窗標題與行程名稱，方便單元測試。
 pub fn matches_game_window(title: &str, process_name: &str) -> bool {
     let proc_lower = process_name.trim().to_ascii_lowercase();
-    if !proc_lower.is_empty() && DEFAULT_GAME_PROCESSES.iter().any(|&p| p == proc_lower) {
-        return true;
+    if !proc_lower.is_empty() {
+        if DEFAULT_GAME_PROCESSES.iter().any(|&p| p == proc_lower) {
+            return true;
+        }
+        if KNOWN_NON_GAME_PROCESSES.iter().any(|&p| p == proc_lower) {
+            return false;
+        }
     }
     let title_lower = title.trim().to_ascii_lowercase();
-    if !title_lower.is_empty()
-        && DEFAULT_GAME_TITLE_KEYWORDS
-            .iter()
-            .any(|&kw| title_lower.contains(kw))
-    {
+    if !title_lower.is_empty() && EXACT_GAME_TITLES.iter().any(|&t| t == title_lower) {
         return true;
     }
     false
@@ -173,5 +195,25 @@ mod tests {
         assert!(matches_game_window("Path of Exile 2", "unknown.exe"));
         assert!(!matches_game_window("Google Chrome", "chrome.exe"));
         assert!(!matches_game_window("Discord", "Discord.exe"));
+    }
+
+    #[test]
+    fn test_matches_game_window_rejects_browsers_and_apps_with_poe_title() {
+        assert!(!matches_game_window(
+            "Path of Exile 2 Trade - Google Chrome",
+            "chrome.exe"
+        ));
+        assert!(!matches_game_window(
+            "Path of Exile 2 Wiki - Microsoft Edge",
+            "msedge.exe"
+        ));
+        assert!(!matches_game_window(
+            "Path of Exile 2 Build - Mozilla Firefox",
+            "firefox.exe"
+        ));
+        assert!(!matches_game_window("Path of Exile 2 - Discord", "Discord.exe"));
+        assert!(!matches_game_window("Path of Exile 2 notes.txt - Notepad", "notepad.exe"));
+        assert!(!matches_game_window("Path of Exile 2", "chrome.exe"));
+        assert!(matches_game_window("Path of Exile 2", "unknown.exe"));
     }
 }

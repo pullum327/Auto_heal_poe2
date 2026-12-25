@@ -114,10 +114,18 @@ impl AppConfig {
             self.mana_profile_rgb = None;
         }
         if self.heal_key.trim().is_empty() {
-            self.heal_key = "1".to_string();
+            if self.heal_key.contains(' ') {
+                self.heal_key = "space".to_string();
+            } else {
+                self.heal_key = "1".to_string();
+            }
         }
         if self.mana_key.trim().is_empty() {
-            self.mana_key = "2".to_string();
+            if self.mana_key.contains(' ') {
+                self.mana_key = "space".to_string();
+            } else {
+                self.mana_key = "2".to_string();
+            }
         }
         if self.hotkey_heal_toggle.trim().is_empty() {
             self.hotkey_heal_toggle = "f6".to_string();
@@ -172,8 +180,8 @@ pub fn load_config(path: &Path) -> AppConfig {
     let mut cfg: AppConfig = match serde_json::from_value(raw_value.clone()) {
         Ok(c) => c,
         Err(err) => {
-            log::warn!("設定檔反序列化失敗 ({err})，備份並還原預設值");
-            return fallback_and_backup(path);
+            log::warn!("設定檔部分欄位格式異常 ({err})，改用逐欄容錯載入以保留有效設定");
+            parse_config_tolerant(&raw_value)
         }
     };
 
@@ -189,6 +197,51 @@ pub fn load_config(path: &Path) -> AppConfig {
     }
 
     cfg.sanitize();
+    cfg
+}
+
+fn parse_config_tolerant(raw_value: &serde_json::Value) -> AppConfig {
+    let mut cfg = AppConfig::default();
+    let Some(obj) = raw_value.as_object() else {
+        return cfg;
+    };
+
+    fn de<T: serde::de::DeserializeOwned>(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+    ) -> Option<T> {
+        obj.get(key).and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+
+    if let Some(v) = de(obj, "heal_key") { cfg.heal_key = v; }
+    if let Some(v) = de(obj, "mana_key") { cfg.mana_key = v; }
+    if let Some(v) = de(obj, "heal_threshold") { cfg.heal_threshold = v; }
+    if let Some(v) = de(obj, "mana_threshold") { cfg.mana_threshold = v; }
+    if let Some(v) = de(obj, "potion_cooldown") { cfg.potion_cooldown = v; }
+    if let Some(v) = de(obj, "heal_cooldown") { cfg.heal_cooldown = v; }
+    if let Some(v) = de(obj, "mana_cooldown") { cfg.mana_cooldown = v; }
+    if let Some(v) = de(obj, "poll_interval_ms") { cfg.poll_interval_ms = v; }
+    if let Some(v) = de(obj, "moving_average_window") { cfg.moving_average_window = v; }
+    if let Some(v) = de(obj, "require_game_focus") { cfg.require_game_focus = v; }
+    if let Some(v) = de(obj, "hotkey_heal_toggle") { cfg.hotkey_heal_toggle = v; }
+    if let Some(v) = de(obj, "hotkey_mana_toggle") { cfg.hotkey_mana_toggle = v; }
+    if let Some(v) = de(obj, "hotkey_master_toggle") { cfg.hotkey_master_toggle = v; }
+    if let Some(v) = de(obj, "master_enabled") { cfg.master_enabled = v; }
+    if let Some(v) = de(obj, "heal_enabled") { cfg.heal_enabled = v; }
+    if let Some(v) = de(obj, "mana_enabled") { cfg.mana_enabled = v; }
+    if let Some(v) = de(obj, "life_orb_rect") { cfg.life_orb_rect = v; }
+    if let Some(v) = de(obj, "mana_orb_rect") { cfg.mana_orb_rect = v; }
+    if let Some(v) = de(obj, "life_orb_rel") { cfg.life_orb_rel = v; }
+    if let Some(v) = de(obj, "mana_orb_rel") { cfg.mana_orb_rel = v; }
+    if let Some(v) = de(obj, "life_reference_hsv") { cfg.life_reference_hsv = v; }
+    if let Some(v) = de(obj, "mana_reference_hsv") { cfg.mana_reference_hsv = v; }
+    if let Some(v) = de(obj, "life_profile_rgb") { cfg.life_profile_rgb = v; }
+    if let Some(v) = de(obj, "mana_profile_rgb") { cfg.mana_profile_rgb = v; }
+    if let Some(v) = de(obj, "overlay_x") { cfg.overlay_x = v; }
+    if let Some(v) = de(obj, "overlay_y") { cfg.overlay_y = v; }
+    if let Some(v) = de(obj, "mini_hud") { cfg.mini_hud = v; }
+    if let Some(v) = de(obj, "orb_radius_percent") { cfg.orb_radius_percent = v; }
+
     cfg
 }
 
@@ -220,9 +273,15 @@ pub fn save_config(config: &AppConfig, path: &Path) -> std::io::Result<()> {
         file.sync_all()?;
     }
 
-    if fs::rename(&tmp_path, path).is_err() {
-        let _ = fs::copy(&tmp_path, path);
+    if let Err(rename_err) = fs::rename(&tmp_path, path) {
+        let copy_res = fs::copy(&tmp_path, path);
         let _ = fs::remove_file(&tmp_path);
+        if let Err(copy_err) = copy_res {
+            return Err(std::io::Error::new(
+                copy_err.kind(),
+                format!("儲存設定檔失敗 (rename: {rename_err}; copy: {copy_err})"),
+            ));
+        }
     }
     Ok(())
 }
@@ -289,5 +348,66 @@ mod tests {
         assert_eq!(loaded.life_profile_rgb.as_ref().map(|v| v.len()), Some(48));
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_save_config_returns_err_when_target_unwritable() {
+        let dir_path = std::env::temp_dir().join(format!(
+            "poe2_auto_flask_unwritable_dir_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir_path);
+        let cfg = AppConfig::default();
+        let res = save_config(&cfg, &dir_path);
+        let _ = fs::remove_dir_all(&dir_path);
+        assert!(
+            res.is_err(),
+            "save_config must return Err when target cannot be overwritten, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn test_load_config_preserves_valid_fields_on_legacy_empty_rect_or_bad_field() {
+        let path = temp_path("partial_bad_fields");
+        let bak = path.with_extension("json.bak");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&bak);
+
+        let profile_json = serde_json::to_string(&vec![[180u8, 30, 30]; 48]).unwrap();
+        let raw = format!(
+            r#"{{
+  "heal_key": "q",
+  "mana_threshold": 65,
+  "life_orb_rect": [],
+  "mana_orb_rect": [1704, 900, 162, 162],
+  "life_orb_rel": [0.05, 0.02, 0.15, 0.15],
+  "life_profile_rgb": {profile_json},
+  "overlay_x": 120.5
+}}"#
+        );
+        fs::write(&path, raw).unwrap();
+
+        let loaded = load_config(&path);
+        let bak_exists = bak.exists();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&bak);
+
+        assert!(!bak_exists, "valid JSON object should not wipe config into .bak");
+        assert_eq!(loaded.heal_key, "q");
+        assert_eq!(loaded.mana_threshold, 65);
+        assert_eq!(loaded.life_orb_rect, None);
+        assert_eq!(loaded.mana_orb_rect, Some([1704, 900, 162, 162]));
+        assert_eq!(loaded.life_orb_rel, Some([0.05, 0.02, 0.15, 0.15]));
+        assert_eq!(loaded.life_profile_rgb.as_ref().map(|v| v.len()), Some(48));
+    }
+
+    #[test]
+    fn test_sanitize_preserves_spacebar_key_binding() {
+        let mut cfg = AppConfig::default();
+        cfg.heal_key = " ".to_string();
+        cfg.mana_key = " ".to_string();
+        cfg.sanitize();
+        assert_eq!(cfg.heal_key, "space");
+        assert_eq!(cfg.mana_key, "space");
     }
 }

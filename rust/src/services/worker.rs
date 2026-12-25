@@ -56,6 +56,14 @@ pub fn build_status(
     (parts.join(" · "), blocked)
 }
 
+fn orb_ready_for_trigger(master_enabled: bool, orb_enabled: bool, detector: &OrbDetector) -> bool {
+    master_enabled
+        && orb_enabled
+        && detector.is_calibrated()
+        && !detector.anomaly_detected()
+        && detector.is_last_frame_valid()
+}
+
 fn resolve_orb_rect(
     orb_type: OrbType,
     cfg: &AppConfig,
@@ -179,14 +187,16 @@ impl PotionWorker {
                         true,
                     );
 
-                    let heal_ready = cached_cfg.master_enabled
-                        && cached_cfg.heal_enabled
-                        && life.is_calibrated()
-                        && !life.anomaly_detected();
-                    let mana_ready = cached_cfg.master_enabled
-                        && cached_cfg.mana_enabled
-                        && mana.is_calibrated()
-                        && !mana.anomaly_detected();
+                    let heal_ready = orb_ready_for_trigger(
+                        cached_cfg.master_enabled,
+                        cached_cfg.heal_enabled,
+                        &life,
+                    );
+                    let mana_ready = orb_ready_for_trigger(
+                        cached_cfg.master_enabled,
+                        cached_cfg.mana_enabled,
+                        &mana,
+                    );
 
                     if heal_ready {
                         if let Some(hp_val) = hp {
@@ -303,5 +313,83 @@ mod tests {
         assert!(msg.contains("生命球"));
         assert!(!msg.contains("魔力球"));
         assert!(blocked);
+    }
+
+    #[test]
+    fn test_black_screen_and_capture_error_block_trigger_immediately() {
+        use crate::core::capture::{RgbImage, ScreenCapture};
+
+        struct MockCap {
+            frames: Vec<Result<RgbImage, String>>,
+            idx: usize,
+        }
+        impl ScreenCapture for MockCap {
+            fn grab_rect(&mut self, _x: i32, _y: i32, w: i32, h: i32) -> Result<RgbImage, String> {
+                let item = &self.frames[self.idx.min(self.frames.len() - 1)];
+                self.idx += 1;
+                match item {
+                    Ok(full) => {
+                        let cw = (w as u32).min(full.width);
+                        let ch = (h as u32).min(full.height);
+                        Ok(full.crop(0, 0, cw, ch).unwrap())
+                    }
+                    Err(e) => Err(e.clone()),
+                }
+            }
+        }
+
+        // Low-HP orb (~30% filled) with non-flat texture so it is a valid reading
+        let mut low_hp = RgbImage {
+            width: 120,
+            height: 120,
+            data: vec![24u8; 120 * 120 * 3],
+        };
+        for y in 78..120 {
+            for x in 0..120 {
+                let r = if y % 2 == 0 { 180 } else { 170 };
+                low_hp.set_pixel(x, y, [r, 26, 26]);
+            }
+        }
+        let black = RgbImage {
+            width: 120,
+            height: 120,
+            data: vec![0u8; 120 * 120 * 3],
+        };
+
+        let mut d = OrbDetector::new(OrbType::Life);
+        d.set_rect(Some([0, 0, 120, 120]));
+        d.set_moving_average_window(3);
+
+        let mut cap = MockCap {
+            frames: vec![
+                Ok(low_hp),
+                Ok(black.clone()),
+                Ok(black),
+                Err("BitBlt 失敗".to_string()),
+            ],
+            idx: 0,
+        };
+        let mut ctrl = PotionController::new(45.0, 0.25);
+
+        let first = d.read_fill_percent(&mut cap).unwrap();
+        assert!(first > 15.0 && first < 45.0);
+        assert!(orb_ready_for_trigger(true, true, &d));
+
+        // Next 3 frames are black screens and a capture error -> must NEVER fire!
+        let mut invalid_fires = 0usize;
+        for step in 1..=3 {
+            let val = d.read_fill_percent(&mut cap);
+            if orb_ready_for_trigger(true, true, &d) {
+                if let Some(hp) = val {
+                    if ctrl.should_fire_at(hp, step as f64) {
+                        invalid_fires += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            invalid_fires, 0,
+            "black screens and capture errors must block triggers immediately on frame 1"
+        );
     }
 }

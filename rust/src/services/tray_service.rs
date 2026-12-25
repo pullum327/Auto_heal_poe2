@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,11 +47,19 @@ impl Default for TrayState {
     }
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+struct TrayThreadSlot {
+    hwnd: isize,
+    stop_requested: bool,
+    exited: bool,
+}
+
 pub struct TrayService {
     state: Arc<Mutex<TrayState>>,
     main_hwnd: Arc<AtomicIsize>,
     #[cfg(windows)]
-    tray_hwnd: Arc<AtomicIsize>,
+    tray_slot: Arc<(Mutex<TrayThreadSlot>, Condvar)>,
     handle: Option<JoinHandle<()>>,
     rx: Receiver<TrayAction>,
 }
@@ -73,15 +81,15 @@ impl TrayService {
         let main_hwnd = Arc::new(AtomicIsize::new(0));
 
         #[cfg(windows)]
-        let tray_hwnd = Arc::new(AtomicIsize::new(0));
+        let tray_slot = Arc::new((Mutex::new(TrayThreadSlot::default()), Condvar::new()));
 
         #[cfg(windows)]
         let handle = {
             let st = Arc::clone(&state);
             let main_h = Arc::clone(&main_hwnd);
-            let tray_h = Arc::clone(&tray_hwnd);
+            let slot_arc = Arc::clone(&tray_slot);
             Some(thread::spawn(move || {
-                win_tray::run_tray_loop(st, main_h, tray_h, tx, repaint_cb);
+                win_tray::run_tray_loop(st, main_h, slot_arc, tx, repaint_cb);
             }))
         };
 
@@ -95,7 +103,7 @@ impl TrayService {
             state,
             main_hwnd,
             #[cfg(windows)]
-            tray_hwnd,
+            tray_slot,
             handle,
             rx,
         }
@@ -122,7 +130,8 @@ impl TrayService {
 
         #[cfg(windows)]
         if tip_changed {
-            let hwnd = self.tray_hwnd.load(Ordering::Acquire);
+            let (lock, _) = &*self.tray_slot;
+            let hwnd = lock.lock().map(|g| g.hwnd).unwrap_or(0);
             if hwnd != 0 {
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -147,7 +156,19 @@ impl TrayService {
     pub fn stop(&mut self) {
         #[cfg(windows)]
         {
-            let hwnd = self.tray_hwnd.load(Ordering::Acquire);
+            let (lock, cvar) = &*self.tray_slot;
+            let hwnd = if let Ok(mut guard) = lock.lock() {
+                guard.stop_requested = true;
+                while guard.hwnd == 0 && !guard.exited {
+                    guard = match cvar.wait(guard) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+                guard.hwnd
+            } else {
+                0
+            };
             if hwnd != 0 {
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -557,10 +578,24 @@ mod win_tray {
     pub fn run_tray_loop(
         state: Arc<Mutex<TrayState>>,
         main_hwnd: Arc<AtomicIsize>,
-        tray_hwnd_slot: Arc<AtomicIsize>,
+        tray_slot: Arc<(Mutex<TrayThreadSlot>, Condvar)>,
         tx: Sender<TrayAction>,
         repaint_cb: Arc<dyn Fn() + Send + Sync>,
     ) {
+        let (lock, cvar) = &*tray_slot;
+        let mark_exited = || {
+            if let Ok(mut g) = lock.lock() {
+                g.hwnd = 0;
+                g.exited = true;
+                cvar.notify_all();
+            }
+        };
+
+        if lock.lock().map(|g| g.stop_requested).unwrap_or(true) {
+            mark_exited();
+            return;
+        }
+
         unsafe {
             let hinstance = GetModuleHandleW(ptr::null());
             let class_name = to_wide("POE2AutoFlaskTrayClass");
@@ -595,9 +630,9 @@ mod win_tray {
             );
             if hwnd.is_null() {
                 log::warn!("無法建立系統列隱藏訊息視窗");
+                mark_exited();
                 return;
             }
-            tray_hwnd_slot.store(hwnd as isize, Ordering::Release);
 
             let icon = create_orb_icon();
             let mut nid: NOTIFYICONDATAW = mem::zeroed();
@@ -624,10 +659,27 @@ mod win_tray {
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *ctx as *mut TrayContext) as isize);
 
-            let mut msg: MSG = mem::zeroed();
-            while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            // 必須在 GWLP_USERDATA 就緒後才發布 hwnd，並同步檢查是否已要求停止
+            let should_run = if let Ok(mut g) = lock.lock() {
+                if g.stop_requested {
+                    false
+                } else {
+                    g.hwnd = hwnd as isize;
+                    cvar.notify_all();
+                    true
+                }
+            } else {
+                false
+            };
+
+            if should_run {
+                let mut msg: MSG = mem::zeroed();
+                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            } else {
+                DestroyWindow(hwnd);
             }
 
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -635,7 +687,29 @@ mod win_tray {
             if !icon.is_null() {
                 DestroyIcon(icon);
             }
-            tray_hwnd_slot.store(0, Ordering::Release);
+            mark_exited();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tray_service_immediate_stop_does_not_deadlock() {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let noop: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            for _ in 0..5 {
+                let mut svc = TrayService::start(TrayState::default(), Arc::clone(&noop));
+                svc.stop();
+            }
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+            "TrayService::stop deadlocked on immediate start/stop"
+        );
     }
 }

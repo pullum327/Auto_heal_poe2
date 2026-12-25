@@ -311,6 +311,11 @@ impl OrbDetector {
         self.anomaly_count >= Self::ANOMALY_THRESHOLD
     }
 
+    /// 僅在最近一幀為有效（非黑屏／非純色遮擋／非擷取失敗）且已取得讀值時允許觸發喝水。
+    pub fn is_last_frame_valid(&self) -> bool {
+        self.anomaly_count == 0 && self.last_raw.is_some()
+    }
+
     pub fn read_fill_percent<C: ScreenCapture>(&mut self, capture: &mut C) -> Option<f64> {
         let rect = self.rect?;
         // 僅擷取乾淨垂直窄帶，大幅降低每幀 BitBlt 像素量
@@ -335,6 +340,10 @@ impl OrbDetector {
         self.history.push_back(raw);
         while self.history.len() > self.window {
             self.history.pop_front();
+        }
+        // 原始幀為 0%（角色死亡或完全空槽）時立即回傳 0.0%，不讓移動平均線殘留值誤觸發補水
+        if raw <= 0.0 {
+            return Some(0.0);
         }
         self.smoothed()
     }
@@ -368,10 +377,16 @@ impl OrbDetector {
                         && cur_dom >= 14.0
                         && (dom_ratio >= 0.42 || (r_ratio >= 0.55 && cur_dom >= 22.0))
                 } else {
-                    // 滿球時此列本來是偏白高光或覆蓋浮水印：看整體亮度與紅通道是否明顯驟降
-                    let ref_l = luma(ref_rgb).max(1.0);
+                    // 低主色參考列（偏白高光／固定浮水印／暗邊框）：
+                    // 絕不把無色差中性灰或暗色基準列當成液體，需呈現真實紅液主色或維持明亮粉紅高光色調
+                    let ref_l = luma(ref_rgb);
                     let cur_l = luma(cur);
-                    cur_dom >= 22.0 || (cr >= rr * 0.68 && cur_l >= ref_l * 0.68 && cr >= cg.min(cb))
+                    (cur_dom >= 22.0 && cr > 45.0)
+                        || (ref_dom >= 8.0
+                            && ref_l >= 110.0
+                            && cur_dom >= (ref_dom * 0.65).max(8.0)
+                            && cr >= rr * 0.78
+                            && cur_l >= ref_l * 0.78)
                 }
             }
             OrbType::Mana => {
@@ -385,10 +400,15 @@ impl OrbDetector {
                         && cb >= cg * 0.80
                         && (dom_ratio >= 0.42 || (b_ratio >= 0.55 && cur_dom >= 22.0))
                 } else {
-                    let ref_l = luma(ref_rgb).max(1.0);
+                    let ref_l = luma(ref_rgb);
                     let cur_l = luma(cur);
-                    (cur_dom >= 22.0 && cb >= cg * 0.80)
-                        || (cb >= rb * 0.68 && cur_l >= ref_l * 0.68)
+                    (cur_dom >= 22.0 && cb > 45.0 && cb >= cg * 0.80)
+                        || (ref_dom >= 8.0
+                            && ref_l >= 110.0
+                            && cur_dom >= (ref_dom * 0.65).max(8.0)
+                            && cb >= cg * 0.85
+                            && cb >= rb * 0.78
+                            && cur_l >= ref_l * 0.78)
                 }
             }
         }
@@ -407,8 +427,8 @@ impl OrbDetector {
 
         let [h, s, v] = rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
 
-        let empty_black = peak <= 38.0
-            || v <= 0.15
+        let empty_black = peak <= 46.0
+            || v <= 0.18
             || (v <= 0.22 && s <= 0.35)
             || (v <= 0.28 && s <= 0.18 && peak <= 58.0);
         let empty_gray = (spread < 40.0 && peak < 135.0 && s < 0.24)
@@ -420,12 +440,12 @@ impl OrbDetector {
 
         let rgb_dom = match self.orb_type {
             OrbType::Mana => {
-                (b > 50.0 && b > r * 1.12 && b >= g * 0.85)
-                    || (b > 40.0 && (b - r) > 18.0 && b >= g * 0.85)
+                (b > 55.0 && b > r * 1.25 && b >= g * 0.85 && (b - r) > 22.0)
+                    || (b > 48.0 && (b - r) > 26.0 && b >= g * 0.85)
             }
             OrbType::Life => {
-                (r > 50.0 && r > g * 1.12 && r > b * 1.12)
-                    || (r > 40.0 && (r - g) > 18.0 && (r - b) > 18.0)
+                (r > 55.0 && r > g * 1.45 && r > b * 1.45 && (r - g) > 28.0 && (r - b) > 28.0)
+                    || (r > 48.0 && (r - g) > 32.0 && (r - b) > 32.0 && r > g * 1.35)
             }
         };
         if rgb_dom {
@@ -443,9 +463,9 @@ impl OrbDetector {
         } else {
             let hue_ok = match self.orb_type {
                 OrbType::Mana => (170.0..=265.0).contains(&h),
-                OrbType::Life => h <= 38.0 || h >= 322.0,
+                OrbType::Life => h <= 22.0 || h >= 335.0,
             };
-            hue_ok && s >= 0.20 && v >= 0.18
+            hue_ok && s >= 0.28 && v >= 0.22
         }
     }
 
@@ -515,56 +535,103 @@ impl OrbDetector {
         }
 
         let total_rows = row_liquid.len();
-        let liquid_total = row_liquid.iter().filter(|&&b| b).count();
-        let liquid_ratio = liquid_total as f64 / total_rows as f64;
-
-        // 由上往下找第一個連續 SURFACE_RUN_ROWS 列皆為液體的液面位置
-        let run = Self::SURFACE_RUN_ROWS;
-        if total_rows >= run {
-            let mut top_surface: Option<usize> = None;
-            for i in 0..=(total_rows - run) {
-                if row_liquid[i..i + run].iter().all(|&b| b) {
-                    top_surface = Some(i);
-                    break;
-                }
-            }
-            if let Some(top_idx) = top_surface {
-                let below = &row_liquid[top_idx..];
-                let below_liquid = below.iter().filter(|&&b| b).count();
-                let below_density = below_liquid as f64 / below.len() as f64;
-                if below_density >= 0.55 {
-                    let surface_fill =
-                        ((total_rows - top_idx) as f64 / total_rows as f64) * 100.0;
-                    return surface_fill.clamp(0.0, 100.0);
-                }
-            }
+        let bottom_band = (total_rows / 6).max(4).min(total_rows);
+        let bottom_has_liquid = row_liquid[total_rows - bottom_band..].iter().any(|&b| b);
+        if !bottom_has_liquid {
+            // 球體液面由下往上填充：底部區域全空代表上方零星像素僅為浮動雜訊／高光
+            return 0.0;
         }
 
-        (liquid_ratio * 100.0).clamp(0.0, 100.0)
+        // 收集連續液體區段並合併 <= MAX_INTERNAL_GAP 列的細微雜訊／浮水印斷口，
+        // 再取錨定於球體底部的最底層主液體區段頂緣作為液面，避免上方孤立雜訊膨脹讀值。
+        const MAX_INTERNAL_GAP: usize = 3;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut cur_start: Option<usize> = None;
+        for (i, &liq) in row_liquid.iter().enumerate() {
+            if liq {
+                if cur_start.is_none() {
+                    cur_start = Some(i);
+                }
+            } else if let Some(s) = cur_start.take() {
+                runs.push((s, i));
+            }
+        }
+        if let Some(s) = cur_start {
+            runs.push((s, total_rows));
+        }
+
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (s, e) in runs {
+            if let Some(last) = merged.last_mut() {
+                if s.saturating_sub(last.1) <= MAX_INTERNAL_GAP {
+                    last.1 = e;
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+
+        let bottom_anchor = total_rows - bottom_band;
+        if let Some(&(seg_start, seg_end)) = merged
+            .iter()
+            .rev()
+            .find(|&&(s, e)| e > bottom_anchor && (e - s) >= Self::SURFACE_RUN_ROWS)
+        {
+            let _ = seg_end;
+            let surface_fill = ((total_rows - seg_start) as f64 / total_rows as f64) * 100.0;
+            return surface_fill.clamp(0.0, 100.0);
+        }
+
+        // 極殘血（不足 SURFACE_RUN_ROWS 列）時僅計底部連通區段
+        if let Some(&(seg_start, seg_end)) = merged.iter().rev().find(|&&(_, e)| e > bottom_anchor) {
+            let count = row_liquid[seg_start..seg_end].iter().filter(|&&b| b).count();
+            return ((count as f64 / total_rows as f64) * 100.0).clamp(0.0, 100.0);
+        }
+
+        0.0
     }
 
-    fn is_frame_anomaly(img: &RgbImage, fill: f64) -> bool {
-        if img.data.is_empty() {
+    fn is_frame_anomaly(img: &RgbImage, _fill: f64) -> bool {
+        let px_count = (img.data.len() / 3) as f64;
+        if px_count <= 0.0 {
             return true;
         }
-        let n = img.data.len() as f64;
-        let sum: f64 = img.data.iter().map(|&v| v as f64).sum();
-        let mean = sum / n;
-        let var: f64 = img
-            .data
-            .iter()
-            .map(|&v| {
-                let d = v as f64 - mean;
-                d * d
-            })
-            .sum::<f64>()
-            / n;
-        let std = var.sqrt();
 
-        if mean < 5.0 && std < 3.0 {
+        // 逐通道計算空間標準差（避免對交錯 RGB 位元組算 std 導致純色非灰畫面被誤判成有紋理）
+        let (mut sum_r, mut sum_g, mut sum_b, mut sum_luma) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for chunk in img.data.chunks_exact(3) {
+            let r = chunk[0] as f64;
+            let g = chunk[1] as f64;
+            let b = chunk[2] as f64;
+            sum_r += r;
+            sum_g += g;
+            sum_b += b;
+            sum_luma += 0.299 * r + 0.587 * g + 0.114 * b;
+        }
+        let mean_r = sum_r / px_count;
+        let mean_g = sum_g / px_count;
+        let mean_b = sum_b / px_count;
+        let mean_luma = sum_luma / px_count;
+
+        let (mut var_r, mut var_g, mut var_b) = (0.0f64, 0.0f64, 0.0f64);
+        for chunk in img.data.chunks_exact(3) {
+            let dr = chunk[0] as f64 - mean_r;
+            let dg = chunk[1] as f64 - mean_g;
+            let db = chunk[2] as f64 - mean_b;
+            var_r += dr * dr;
+            var_g += dg * dg;
+            var_b += db * db;
+        }
+        let max_spatial_std = (var_r / px_count)
+            .sqrt()
+            .max((var_g / px_count).sqrt())
+            .max((var_b / px_count).sqrt());
+
+        // 純黑畫面或完全無空間變化的純色遮擋畫面一律判為異常
+        if mean_luma < 5.0 && max_spatial_std < 3.0 {
             return true;
         }
-        if std < 2.0 && (fill <= 0.5 || fill >= 99.5) {
+        if max_spatial_std < 1.5 {
             return true;
         }
         false
@@ -716,5 +783,224 @@ mod tests {
         assert!(v1 > 90.0);
         assert!((v2 - v3).abs() < 1e-6);
         assert!((v3 - v4).abs() < 1e-6);
+    }
+
+    struct SeqCapture {
+        items: Vec<Result<RgbImage, String>>,
+        idx: usize,
+    }
+
+    impl ScreenCapture for SeqCapture {
+        fn grab_rect(&mut self, _x: i32, _y: i32, w: i32, h: i32) -> Result<RgbImage, String> {
+            let item = &self.items[self.idx.min(self.items.len() - 1)];
+            self.idx += 1;
+            match item {
+                Ok(full) => {
+                    let cw = (w as u32).min(full.width);
+                    let ch = (h as u32).min(full.height);
+                    Ok(full.crop(0, 0, cw, ch).unwrap())
+                }
+                Err(e) => Err(e.clone()),
+            }
+        }
+    }
+
+    fn textured_img(w: u32, h: u32, a: [u8; 3], b: [u8; 3]) -> RgbImage {
+        let mut img = solid_img(w, h, a);
+        for y in (0..h).step_by(2) {
+            for x in 0..w {
+                img.set_pixel(x, y, b);
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn test_uniform_solid_color_occlusion_triggers_anomaly_for_any_hue() {
+        let mut d_life = OrbDetector::new(OrbType::Life);
+        d_life.set_rect(Some([0, 0, 120, 120]));
+        let mut prof = vec![[170, 28, 28]; PROFILE_SAMPLES];
+        for row in prof.iter_mut().take(9) {
+            *row = [190, 185, 185];
+        }
+        d_life.set_profile_rgb(Some(prof));
+
+        // 1. Flat non-gray solid dark blue [10, 15, 38]
+        let mut cap_blue = FakeCapture {
+            frames: vec![solid_img(120, 120, [10, 15, 38])],
+            idx: 0,
+        };
+        for _ in 0..12 {
+            let _ = d_life.read_fill_percent(&mut cap_blue);
+        }
+        assert!(
+            d_life.anomaly_detected(),
+            "flat solid non-gray [10,15,38] must trigger anomaly_detected"
+        );
+
+        // 2. Flat solid gray [180, 180, 180] with highlight rows in profile
+        d_life.reset_state();
+        let mut cap_gray = FakeCapture {
+            frames: vec![solid_img(120, 120, [180, 180, 180])],
+            idx: 0,
+        };
+        for _ in 0..12 {
+            let _ = d_life.read_fill_percent(&mut cap_gray);
+        }
+        assert!(
+            d_life.anomaly_detected(),
+            "flat solid gray [180,180,180] must trigger anomaly_detected"
+        );
+    }
+
+    #[test]
+    fn test_dead_zero_orb_reports_zero_immediately_even_with_moving_average() {
+        let full = textured_img(120, 120, [180, 28, 28], [168, 26, 26]);
+        let dead = textured_img(120, 120, [22, 22, 24], [28, 28, 30]);
+        let mut d = OrbDetector::new(OrbType::Life);
+        d.set_rect(Some([0, 0, 120, 120]));
+        d.set_moving_average_window(5);
+        d.set_profile_rgb(Some(extract_vertical_profile(&full, OrbType::Life)));
+
+        let mut cap = SeqCapture {
+            items: vec![
+                Ok(full.clone()),
+                Ok(full.clone()),
+                Ok(full.clone()),
+                Ok(full.clone()),
+                Ok(full),
+                Ok(dead.clone()),
+                Ok(dead.clone()),
+                Ok(dead),
+            ],
+            idx: 0,
+        };
+        for _ in 0..5 {
+            let v = d.read_fill_percent(&mut cap).unwrap();
+            assert!(v > 90.0);
+        }
+        for frame in 1..=3 {
+            let v = d.read_fill_percent(&mut cap).unwrap();
+            assert!(
+                v <= 0.0,
+                "dead 0% orb on frame {frame} must immediately report 0.0% so potion does not fire, got {v:.2}%"
+            );
+        }
+    }
+
+    #[test]
+    fn test_profile_diff_neutral_watermark_and_dark_ref_do_not_misclassify_liquid() {
+        // Case A: Fixed neutral watermark on top 9 rows -> 40% HP must stay < 45%, 0% dead must be 0%
+        let mut prof = vec![[175, 28, 28]; PROFILE_SAMPLES];
+        for row in prof.iter_mut().take(9) {
+            *row = [190, 190, 190];
+        }
+        let mut d_life = OrbDetector::new(OrbType::Life);
+        d_life.set_profile_rgb(Some(prof));
+
+        let mut orb_40 = solid_img(120, 120, [24, 24, 26]);
+        for y in 0..32 {
+            for x in 0..120 {
+                orb_40.set_pixel(x, y, [190, 190, 190]);
+            }
+        }
+        for y in 70..120 {
+            for x in 0..120 {
+                orb_40.set_pixel(x, y, [175, 28, 28]);
+            }
+        }
+        let fill_40 = d_life.compute_fill(&orb_40);
+        assert!(
+            fill_40 > 25.0 && fill_40 < 45.0,
+            "40% HP with neutral watermark should read ~40%, got {fill_40:.2}%"
+        );
+
+        let mut orb_0 = solid_img(120, 120, [24, 24, 26]);
+        for y in 0..32 {
+            for x in 0..120 {
+                orb_0.set_pixel(x, y, [190, 190, 190]);
+            }
+        }
+        assert!(
+            d_life.compute_fill(&orb_0) <= 0.1,
+            "0% dead orb with neutral watermark must read 0%"
+        );
+
+        // Case B: Dark empty reference rows (e.g. calibrated at 85% full) on completely empty dark orb
+        let mut prof_dark = vec![[175, 28, 28]; PROFILE_SAMPLES];
+        for row in prof_dark.iter_mut().take(8) {
+            *row = [25, 25, 26];
+        }
+        d_life.set_profile_rgb(Some(prof_dark));
+        let empty_dark = solid_img(120, 120, [25, 25, 26]);
+        assert!(
+            d_life.compute_fill(&empty_dark) <= 0.1,
+            "empty dark orb against dark ref rows must read 0%"
+        );
+
+        // Case C: Mana orb with warm/pink overlay on top highlight over empty 0% orb
+        let mut prof_mana = vec![[30, 80, 200]; PROFILE_SAMPLES];
+        for row in prof_mana.iter_mut().take(6) {
+            *row = [180, 185, 195];
+        }
+        let mut d_mana = OrbDetector::new(OrbType::Mana);
+        d_mana.set_profile_rgb(Some(prof_mana));
+        let mut empty_mana = solid_img(120, 120, [22, 22, 24]);
+        for y in 0..24 {
+            for x in 0..120 {
+                empty_mana.set_pixel(x, y, [200, 160, 145]);
+            }
+        }
+        assert!(
+            d_mana.compute_fill(&empty_mana) <= 0.1,
+            "0% mana orb with warm/pink top pixels must read 0%"
+        );
+    }
+
+    #[test]
+    fn test_top_artifact_above_empty_gap_does_not_inflate_low_hp() {
+        let mut d = OrbDetector::new(OrbType::Life);
+        d.set_profile_rgb(Some(vec![[175, 28, 28]; PROFILE_SAMPLES]));
+
+        // 42% real HP at bottom + 6px red glare artifact near top separated by large empty gap
+        let mut img = solid_img(120, 120, [24, 24, 26]);
+        for y in 20..27 {
+            for x in 0..120 {
+                img.set_pixel(x, y, [175, 28, 28]);
+            }
+        }
+        for y in 68..120 {
+            for x in 0..120 {
+                img.set_pixel(x, y, [175, 28, 28]);
+            }
+        }
+        let fill = d.compute_fill(&img);
+        assert!(
+            fill > 30.0 && fill < 50.0,
+            "top 6px red artifact above empty gap must not inflate 42% HP, got {fill:.2}%"
+        );
+    }
+
+    #[test]
+    fn test_fallback_rejects_brown_ui_and_dark_empty_shadows() {
+        let d_life = OrbDetector::new(OrbType::Life);
+        let d_mana = OrbDetector::new(OrbType::Mana);
+
+        let brown_ui = textured_img(120, 120, [100, 75, 50], [104, 78, 52]);
+        let dark_maroon = textured_img(120, 120, [42, 15, 15], [44, 16, 16]);
+        let dark_blue = textured_img(120, 120, [10, 20, 42], [12, 22, 44]);
+
+        assert!(
+            d_life.compute_fill(&brown_ui) < 15.0,
+            "fallback Life detector must reject brown/wooden UI"
+        );
+        assert!(
+            d_life.compute_fill(&dark_maroon) < 15.0,
+            "fallback Life detector must reject very dark empty shadow"
+        );
+        assert!(
+            d_mana.compute_fill(&dark_blue) < 15.0,
+            "fallback Mana detector must reject very dark empty shadow"
+        );
     }
 }
