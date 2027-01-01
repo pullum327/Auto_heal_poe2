@@ -1,4 +1,4 @@
-//! 暗黑毛玻璃主浮層（Full HUD）與精簡膠囊模式（Mini HUD）雙形態渲染。
+//! 精簡毛玻璃 2.0（風格 3）主浮層（Full HUD）與單行水平 Mini HUD 渲染。
 
 use std::time::Instant;
 
@@ -9,24 +9,52 @@ use egui::{
 
 use crate::config::AppConfig;
 use crate::services::worker::WorkerStatus;
+use crate::services::zone_watcher::{format_duration_mmss, ZoneKind};
 use crate::ui::theme::{
-    header_vector_button, paint_dark_glass_window, paint_glow_switch, paint_interactive_glow_bar,
-    paint_resource_card_bg, paint_status_pill, with_alpha, HeaderIconKind, HudStatusKind,
-    ACCENT_HP, ACCENT_MP, BORDER_WINDOW, DIVIDER_LINE, STATUS_ACTIVE, STATUS_IDLE, STATUS_PAUSED,
+    css_rgba, header_vector_button, paint_dark_glass_window, paint_glow_switch,
+    paint_interactive_glow_bar, paint_resource_card_bg, paint_status_pill, with_alpha,
+    HeaderIconKind, HudStatusKind, ACCENT_HP, ACCENT_HP_SOFT, ACCENT_MP, ACCENT_MP_SOFT,
+    BORDER_WINDOW, DIVIDER_LINE, STATUS_ACTIVE, STATUS_IDLE, STATUS_IDLE_TEXT, STATUS_PAUSED,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
-pub const FULL_HUD_WIDTH: f32 = 420.0;
-pub const FULL_HUD_HEIGHT: f32 = 330.0;
+pub const FULL_HUD_WIDTH: f32 = 384.0;
+pub const FULL_HUD_HEIGHT: f32 = 278.0;
+pub const FULL_HUD_STATS_HEIGHT: f32 = 310.0;
 
-pub const MINI_HUD_WIDTH: f32 = 252.0;
-pub const MINI_HUD_HEIGHT: f32 = 58.0;
+pub const MINI_HUD_WIDTH: f32 = 264.0;
+pub const MINI_HUD_STATS_WIDTH: f32 = 352.0;
+pub const MINI_HUD_HEIGHT: f32 = 52.0;
+
+pub fn target_hud_size(cfg: &AppConfig) -> Vec2 {
+    if cfg.mini_hud {
+        Vec2::new(
+            if cfg.show_map_stats {
+                MINI_HUD_STATS_WIDTH
+            } else {
+                MINI_HUD_WIDTH
+            },
+            MINI_HUD_HEIGHT,
+        )
+    } else {
+        Vec2::new(
+            FULL_HUD_WIDTH,
+            if cfg.show_map_stats {
+                FULL_HUD_STATS_HEIGHT
+            } else {
+                FULL_HUD_HEIGHT
+            },
+        )
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct OverlayEvents {
     pub toggle_heal: bool,
     pub toggle_mana: bool,
     pub toggle_master: bool,
+    pub toggle_only_combat_zone: bool,
+    pub toggle_show_map_stats: bool,
     pub toggle_mini_hud: bool,
     pub minimize_to_tray: bool,
     pub new_heal_threshold: Option<i32>,
@@ -61,6 +89,16 @@ pub fn compute_hud_status(cfg: &AppConfig, status: &WorkerStatus) -> (HudStatusK
     } else if status.blocked {
         let label = if status.message.contains("等待進入") {
             "待命中".to_string()
+        } else if status.is_loading {
+            "載入中".to_string()
+        } else if cfg.only_in_combat_zone && !status.zone_kind.is_combat() {
+            match status.zone_kind {
+                ZoneKind::Hideout => "藏身處".to_string(),
+                ZoneKind::Town => "城鎮中".to_string(),
+                ZoneKind::Menu => "選角中".to_string(),
+                ZoneKind::Unknown => "待偵測".to_string(),
+                ZoneKind::Combat => unreachable!(),
+            }
         } else if status.message.contains("定位") || status.message.contains("校正") {
             "需校正".to_string()
         } else {
@@ -73,11 +111,18 @@ pub fn compute_hud_status(cfg: &AppConfig, status: &WorkerStatus) -> (HudStatusK
         };
         (HudStatusKind::Idle, label, tip)
     } else if status.game_active && (status.hp.is_some() || status.mp.is_some()) {
-        (
-            HudStatusKind::Active,
-            "監控中".to_string(),
-            "即時監控 POE2 生命球與魔力球".to_string(),
-        )
+        let (label, tip) = if cfg.only_in_combat_zone && !status.zone_name.is_empty() {
+            (
+                "刷圖中".to_string(),
+                format!("即時監控中 · {}", status.zone_name),
+            )
+        } else {
+            (
+                "監控中".to_string(),
+                "即時監控 POE2 生命球與魔力球".to_string(),
+            )
+        };
+        (HudStatusKind::Active, label, tip)
     } else {
         (
             HudStatusKind::Idle,
@@ -94,11 +139,7 @@ pub fn render_overlay(
     toast_msg: Option<&str>,
     last_size: &mut Vec2,
 ) -> OverlayEvents {
-    let target_size = if cfg.mini_hud {
-        Vec2::new(MINI_HUD_WIDTH, MINI_HUD_HEIGHT)
-    } else {
-        Vec2::new(FULL_HUD_WIDTH, FULL_HUD_HEIGHT)
-    };
+    let target_size = target_hud_size(cfg);
     if (*last_size - target_size).length_sq() > 1.0 {
         *last_size = target_size;
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(target_size));
@@ -109,7 +150,6 @@ pub fn render_overlay(
     let mana_flash = flash_strength(status.last_mana_fire);
     let time_sec = ctx.input(|i| i.time);
 
-    // 呼吸燈或 250ms 觸發閃光期間維持平滑重繪
     if status_kind == HudStatusKind::Active || heal_flash > 0.0 || mana_flash > 0.0 {
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
@@ -154,6 +194,24 @@ fn attach_context_menu(resp: &egui::Response, cfg: &AppConfig, events: &mut Over
         }
         if ui.button("最小化至系統列").clicked() {
             events.minimize_to_tray = true;
+            ui.close_menu();
+        }
+        let zone_txt = if cfg.only_in_combat_zone {
+            "✓ 僅刷圖／戰鬥地圖啟用"
+        } else {
+            "  僅刷圖／戰鬥地圖啟用"
+        };
+        if ui.button(zone_txt).clicked() {
+            events.toggle_only_combat_zone = true;
+            ui.close_menu();
+        }
+        let stats_txt = if cfg.show_map_stats {
+            "✓ 顯示本張圖計時／今日刷圖數"
+        } else {
+            "  顯示本張圖計時／今日刷圖數"
+        };
+        if ui.button(stats_txt).clicked() {
+            events.toggle_show_map_stats = true;
             ui.close_menu();
         }
         ui.separator();
@@ -210,9 +268,8 @@ fn render_full_hud(
         .frame(Frame::NONE.fill(Color32::TRANSPARENT))
         .show(ctx, |ui| {
             let panel_rect = ui.max_rect().shrink(2.0);
-            paint_dark_glass_window(ui.painter(), panel_rect, 14, false);
+            paint_dark_glass_window(ui.painter(), panel_rect, 16, false);
 
-            // 背景拖曳區與右鍵選單
             let bg_resp = ui.interact(
                 panel_rect,
                 egui::Id::new("hud_drag_area"),
@@ -223,20 +280,20 @@ fn render_full_hud(
             }
             attach_context_menu(&bg_resp, cfg, &mut events);
 
-            let inner = panel_rect.shrink2(Vec2::new(20.0, 18.0));
+            let inner = panel_rect.shrink2(Vec2::new(16.0, 14.0));
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(7.0, 0.0);
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
 
-                // --- 3.1 頂部標題列 (Header Bar) ---
+                // --- 頂部標題列 ---
                 ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 32.0),
+                    Vec2::new(ui.available_width(), 28.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.label(RichText::new("POE2").size(17.5).strong().color(TEXT_PRIMARY));
-                        ui.label(RichText::new("Auto Flask").size(15.5).color(TEXT_SECONDARY));
+                        ui.label(RichText::new("POE2").size(15.5).strong().color(TEXT_PRIMARY));
+                        ui.label(RichText::new("Auto Flask").size(12.5).color(TEXT_SECONDARY));
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             if header_vector_button(ui, HeaderIconKind::Close, "關閉程式") {
                                 events.quit = true;
                             }
@@ -265,46 +322,31 @@ fn render_full_hud(
                                 events.toggle_mini_hud = true;
                             }
 
-                            ui.add_space(2.0);
+                            ui.add_space(4.0);
                             let pill_label = toast_msg.unwrap_or(status_label);
                             paint_status_pill(ui, status_kind, pill_label, status_tip, time_sec);
                         });
                     },
                 );
 
-                // 細緻分隔線（含左右裝飾小折角與寬鬆留白）
-                ui.add_space(10.0);
-                let (sep_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
-                let p = ui.painter();
-                let y = sep_rect.top() + 1.0;
-                p.line_segment(
-                    [Pos2::new(sep_rect.left(), y), Pos2::new(sep_rect.right(), y)],
-                    Stroke::new(1.0_f32, DIVIDER_LINE),
-                );
-                p.line_segment(
-                    [Pos2::new(sep_rect.left(), y), Pos2::new(sep_rect.left(), y + 4.0)],
-                    Stroke::new(1.0_f32, DIVIDER_LINE),
-                );
-                p.line_segment(
-                    [Pos2::new(sep_rect.right(), y), Pos2::new(sep_rect.right(), y + 4.0)],
-                    Stroke::new(1.0_f32, DIVIDER_LINE),
-                );
                 ui.add_space(12.0);
 
-                // 暫停時整體卡片區透明度降至 0.6
-                let master_opacity = if cfg.master_enabled { 1.0_f32 } else { 0.60_f32 };
+                let master_opacity = if cfg.master_enabled { 1.0_f32 } else { 0.58_f32 };
+                let life_calibrated = cfg.life_orb_rect.is_some() || cfg.life_orb_rel.is_some();
+                let mana_calibrated = cfg.mana_orb_rect.is_some() || cfg.mana_orb_rel.is_some();
 
-                // --- 3.2 HP 資源監控卡片 ---
+                // --- HP 卡片（左側 4px 玫瑰紅色條 + 極淡漸層） ---
                 let hp_res = render_resource_card(
                     ui,
                     "hp_card",
                     "HP 生命",
                     status.hp,
+                    if life_calibrated { "NO SIGNAL" } else { "等待校正" },
                     cfg.heal_threshold,
                     cfg.heal_enabled,
                     &cfg.hotkey_heal_toggle.to_ascii_uppercase(),
                     ACCENT_HP,
+                    ACCENT_HP_SOFT,
                     master_opacity,
                     heal_flash,
                 );
@@ -315,18 +357,20 @@ fn render_full_hud(
                     events.new_heal_threshold = Some(t);
                 }
 
-                ui.add_space(14.0);
+                ui.add_space(10.0);
 
-                // --- 3.2 MP 資源監控卡片 ---
+                // --- MP 卡片（左側 4px 科技藍色條 + 極淡漸層） ---
                 let mp_res = render_resource_card(
                     ui,
                     "mp_card",
                     "MP 魔力",
                     status.mp,
+                    if mana_calibrated { "NO SIGNAL" } else { "等待校正" },
                     cfg.mana_threshold,
                     cfg.mana_enabled,
                     &cfg.hotkey_mana_toggle.to_ascii_uppercase(),
                     ACCENT_MP,
+                    ACCENT_MP_SOFT,
                     master_opacity,
                     mana_flash,
                 );
@@ -336,10 +380,72 @@ fn render_full_hud(
                 if let Some(t) = mp_res.new_threshold {
                     events.new_mana_threshold = Some(t);
                 }
+
+                // --- 簡潔底部統計列（border-t border-white/10） ---
+                if cfg.show_map_stats {
+                    ui.add_space(12.0);
+                    render_full_map_stats_footer(ui, status);
+                }
             });
         });
 
     events
+}
+
+fn render_full_map_stats_footer(ui: &mut Ui, status: &WorkerStatus) {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    let p = ui.painter();
+
+    // 頂部 1px 淡白分隔線
+    p.line_segment(
+        [Pos2::new(rect.left(), rect.top()), Pos2::new(rect.right(), rect.top())],
+        Stroke::new(1.0_f32, DIVIDER_LINE),
+    );
+
+    let cy = rect.top() + 13.5;
+    let in_combat = status.zone_kind.is_combat() && !status.is_loading;
+
+    let left_text = match status.current_map_elapsed_secs {
+        Some(secs) => {
+            let mmss = format_duration_mmss(secs);
+            if status.zone_kind.is_combat() {
+                if !status.zone_name.is_empty() {
+                    format!("本圖 {mmss}  ·  {}", status.zone_name)
+                } else {
+                    format!("本圖 {mmss}")
+                }
+            } else {
+                format!("上圖 {mmss}")
+            }
+        }
+        None => "本圖 --:--".to_string(),
+    };
+
+    p.text(
+        Pos2::new(rect.left() + 2.0, cy),
+        Align2::LEFT_CENTER,
+        left_text,
+        FontId::monospace(11.5),
+        if in_combat { TEXT_PRIMARY } else { TEXT_SECONDARY },
+    );
+    p.text(
+        Pos2::new(rect.right() - 2.0, cy),
+        Align2::RIGHT_CENTER,
+        format!("今日 {} 張", status.today_map_count),
+        FontId::monospace(11.5),
+        TEXT_SECONDARY,
+    );
+
+    resp.on_hover_text(format!(
+        "目前區域：{}\n今日不重複刷圖：{} 張（同張圖回藏身處不重複計數、計時自動暫停與續計）",
+        if status.zone_name.is_empty() {
+            "未知"
+        } else {
+            status.zone_name.as_str()
+        },
+        status.today_map_count
+    ));
 }
 
 struct CardAction {
@@ -353,10 +459,12 @@ fn render_resource_card(
     id_salt: &str,
     title: &str,
     value: Option<f64>,
+    empty_label: &str,
     threshold: i32,
     enabled: bool,
     hotkey: &str,
     accent: Color32,
+    soft_label_color: Color32,
     master_opacity: f32,
     flash_strength: f32,
 ) -> CardAction {
@@ -365,8 +473,8 @@ fn render_resource_card(
         new_threshold: None,
     };
 
-    let card_opacity = master_opacity * if enabled { 1.0_f32 } else { 0.45_f32 };
-    let card_h = 108.0_f32;
+    let card_opacity = master_opacity * if enabled { 1.0_f32 } else { 0.48_f32 };
+    let card_h = 94.0_f32;
     let (card_rect, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), card_h), Sense::hover());
 
@@ -379,73 +487,79 @@ fn render_resource_card(
         flash_strength,
     );
 
-    let inner = card_rect.shrink2(Vec2::new(16.0, 13.0));
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(7.0, 6.0);
+    // 左側多留 4px 避開 4px 語意色條（使用 new_child 獨立繪製，不更動父層 cursor 位置）
+    let inner = Rect::from_min_max(
+        Pos2::new(card_rect.left() + 16.0, card_rect.top() + 10.0),
+        Pos2::new(card_rect.right() - 12.0, card_rect.bottom() - 10.0),
+    );
+    let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    let ui = &mut child_ui;
+    {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
 
-        // 第一行：左側 8px 圓點 + 標題；右側 發光 Switch + 熱鍵
-        ui.horizontal(|ui| {
-            let dot_color = if enabled {
-                with_alpha(accent, card_opacity)
-            } else {
-                with_alpha(TEXT_MUTED, card_opacity)
-            };
-            let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-            ui.painter().circle_filled(dot_r.center(), 4.0, dot_color);
-            ui.label(
-                RichText::new(title)
-                    .size(14.5)
-                    .strong()
-                    .color(with_alpha(TEXT_PRIMARY, card_opacity)),
-            );
+        // 上半部：左（小標題 + 粗體數值或空值狀態），右（< 門檻 + Toggle + 熱鍵）
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 48.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let label_col = if enabled {
+                        with_alpha(soft_label_color, card_opacity)
+                    } else {
+                        with_alpha(TEXT_SECONDARY, card_opacity)
+                    };
+                    ui.label(RichText::new(title).size(11.5).strong().color(label_col));
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 7.0;
-                ui.label(
-                    RichText::new(hotkey)
-                        .size(12.5)
-                        .color(with_alpha(TEXT_SECONDARY, card_opacity)),
-                );
-                if paint_glow_switch(ui, enabled, accent, card_opacity) {
-                    action.toggled = true;
-                }
-            });
-        });
+                    match value {
+                        Some(v) => {
+                            let pct_str = format!("{:.0}%", v.clamp(0.0, 100.0));
+                            ui.label(
+                                RichText::new(pct_str)
+                                    .size(22.0)
+                                    .strong()
+                                    .color(with_alpha(TEXT_PRIMARY, card_opacity)),
+                            );
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new(empty_label)
+                                    .size(13.5)
+                                    .strong()
+                                    .color(with_alpha(STATUS_IDLE_TEXT, card_opacity)),
+                            );
+                        }
+                    }
+                });
 
-        // 第二行：左側 26px 粗體等寬數值；門檻刻度正上方顯示 `< 45%`
-        let (row2_rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
-        let p = ui.painter();
-        let pct_str = match value {
-            Some(v) => format!("{:.0}%", v.clamp(0.0, 100.0)),
-            None => "--%".to_string(),
-        };
-        p.text(
-            Pos2::new(row2_rect.left(), row2_rect.center().y),
-            Align2::LEFT_CENTER,
-            pct_str,
-            FontId::proportional(26.0),
-            with_alpha(TEXT_PRIMARY, card_opacity),
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(
+                        RichText::new(hotkey)
+                            .size(11.5)
+                            .monospace()
+                            .color(with_alpha(TEXT_SECONDARY, card_opacity)),
+                    );
+                    if paint_glow_switch(ui, enabled, accent, card_opacity) {
+                        action.toggled = true;
+                    }
+                    ui.label(
+                        RichText::new(format!("< {threshold}%"))
+                            .size(12.0)
+                            .monospace()
+                            .color(with_alpha(TEXT_SECONDARY, card_opacity)),
+                    );
+                });
+            },
         );
 
-        let t_frac = (threshold as f32 / 100.0).clamp(0.10, 0.90);
-        let label_x = (row2_rect.left() + row2_rect.width() * t_frac)
-            .clamp(row2_rect.left() + 96.0, row2_rect.right() - 32.0);
-        p.text(
-            Pos2::new(label_x, row2_rect.bottom() - 7.0),
-            Align2::CENTER_CENTER,
-            format!("< {threshold}%"),
-            FontId::proportional(13.0),
-            with_alpha(TEXT_SECONDARY, card_opacity),
-        );
+        ui.add_space(6.0);
 
-        ui.add_space(2.0);
-
-        // 第三行：可點擊/拖曳直接調整門檻的發光進度條
+        // 下半部：可拖曳門檻進度條
         let frac = value.map(|v| (v / 100.0) as f32).unwrap_or(0.0);
-        if let Some(new_t) = paint_interactive_glow_bar(
+        if let Some(next_t) = paint_interactive_glow_bar(
             ui,
-            egui::Id::new(id_salt),
+            egui::Id::new(id_salt).with("bar"),
             frac,
             threshold,
             accent,
@@ -453,14 +567,13 @@ fn render_resource_card(
             card_opacity,
             true,
         ) {
-            action.new_threshold = Some(new_t);
+            action.new_threshold = Some(next_t);
         }
-    });
+    }
 
     action
 }
 
-/// 精簡膠囊模式（Mini HUD）：雙細條暗黑毛玻璃膠囊，支援拖曳、右鍵與一鍵展開。
 #[allow(clippy::too_many_arguments)]
 fn render_mini_capsule(
     ctx: &Context,
@@ -478,13 +591,13 @@ fn render_mini_capsule(
         .frame(Frame::NONE.fill(Color32::TRANSPARENT))
         .show(ctx, |ui| {
             let capsule_rect = ui.max_rect().shrink(2.0);
-            let cr = CornerRadius::same(24);
+            let cr = CornerRadius::same(16);
             let painter = ui.painter();
 
-            // 暗黑毛玻璃膠囊外殼
-            paint_dark_glass_window(painter, capsule_rect, 24, false);
+            // 精簡毛玻璃 2.0 均勻外殼（無上下亮度斷層）
+            paint_dark_glass_window(painter, capsule_rect, 16, false);
 
-            // 補水觸發瞬間膠囊外框閃光
+            // 補水觸發瞬間外框閃光
             if heal_flash > 0.02 || mana_flash > 0.02 {
                 let (c, s) = if heal_flash >= mana_flash {
                     (ACCENT_HP, heal_flash)
@@ -494,10 +607,7 @@ fn render_mini_capsule(
                 painter.rect_stroke(
                     capsule_rect,
                     cr,
-                    Stroke::new(
-                        1.6_f32,
-                        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (220.0 * s) as u8),
-                    ),
+                    Stroke::new(1.5_f32, css_rgba(c.r(), c.g(), c.b(), (220.0 * s) as u8)),
                     StrokeKind::Inside,
                 );
             } else {
@@ -509,7 +619,6 @@ fn render_mini_capsule(
                 );
             }
 
-            // 整顆膠囊支援自由拖曳與右鍵選單
             let bg_resp = ui.interact(
                 capsule_rect,
                 egui::Id::new("mini_hud_drag"),
@@ -520,14 +629,17 @@ fn render_mini_capsule(
             }
             attach_context_menu(&bg_resp, cfg, &mut events);
 
-            let inner = capsule_rect.shrink2(Vec2::new(12.0, 7.0));
+            let inner = capsule_rect.shrink2(Vec2::new(12.0, 8.0));
             let master_op = if cfg.master_enabled { 1.0_f32 } else { 0.55_f32 };
+            let life_calibrated = cfg.life_orb_rect.is_some() || cfg.life_orb_rel.is_some();
+            let mana_calibrated = cfg.mana_orb_rect.is_some() || cfg.mana_orb_rel.is_some();
 
+            // 風格 3 單行水平佈局：狀態點 | 雙細條(HP/MP + 數值) | 分隔線 + 精簡統計(59 · 06:55) | 展開按鈕
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = 10.0;
 
-                    // 左側狀態呼吸點
+                    // 左側狀態點
                     let dot_color = match status_kind {
                         HudStatusKind::Active => STATUS_ACTIVE,
                         HudStatusKind::Idle => STATUS_IDLE,
@@ -538,20 +650,21 @@ fn render_mini_capsule(
                         let pulse = ((time_sec * 3.0).sin() * 0.5 + 0.5) as f32;
                         ui.painter().circle_filled(
                             dot_r.center(),
-                            3.2 + pulse * 2.5,
-                            Color32::from_rgba_unmultiplied(
+                            3.4 + pulse * 2.4,
+                            css_rgba(
                                 dot_color.r(),
                                 dot_color.g(),
                                 dot_color.b(),
-                                (55.0 + pulse * 65.0) as u8,
+                                (65.0 + pulse * 70.0) as u8,
                             ),
                         );
                     }
-                    ui.painter().circle_filled(dot_r.center(), 3.2, dot_color);
+                    ui.painter().circle_filled(dot_r.center(), 3.6, dot_color);
                     dot_resp.on_hover_text(status_tip);
 
-                    // 中間雙細條（HP 上、MP 下）
-                    let bars_w = (ui.available_width() - 32.0).max(80.0);
+                    // 中間雙細條（計算扣除右側統計與展開按鈕的寬度）
+                    let right_reserve = if cfg.show_map_stats { 114.0 } else { 32.0 };
+                    let bars_w = (ui.available_width() - right_reserve).max(96.0);
                     ui.allocate_ui_with_layout(
                         Vec2::new(bars_w, inner.height()),
                         Layout::top_down(Align::LEFT),
@@ -560,6 +673,7 @@ fn render_mini_capsule(
                             render_mini_bar_line(
                                 ui,
                                 status.hp,
+                                if life_calibrated { "NO SIG" } else { "待校正" },
                                 cfg.heal_threshold,
                                 ACCENT_HP,
                                 cfg.heal_enabled,
@@ -568,6 +682,7 @@ fn render_mini_capsule(
                             render_mini_bar_line(
                                 ui,
                                 status.mp,
+                                if mana_calibrated { "NO SIG" } else { "待校正" },
                                 cfg.mana_threshold,
                                 ACCENT_MP,
                                 cfg.mana_enabled,
@@ -576,7 +691,40 @@ fn render_mini_capsule(
                         },
                     );
 
-                    // 右側一鍵展開按鈕
+                    // 右側：垂直分隔線 + 合併統計（今日張數 · 本圖計時）
+                    if cfg.show_map_stats {
+                        let (sep_r, _) =
+                            ui.allocate_exact_size(Vec2::new(1.0, inner.height() - 4.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [sep_r.center_top(), sep_r.center_bottom()],
+                            Stroke::new(1.0_f32, DIVIDER_LINE),
+                        );
+
+                        let mmss = status
+                            .current_map_elapsed_secs
+                            .map(format_duration_mmss)
+                            .unwrap_or_else(|| "--:--".to_string());
+                        let stats_str = format!("{} · {mmss}", status.today_map_count);
+                        let in_combat = status.zone_kind.is_combat() && !status.is_loading;
+                        let lbl = ui.label(
+                            RichText::new(stats_str)
+                                .size(11.0)
+                                .monospace()
+                                .color(if in_combat { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                        );
+                        lbl.on_hover_text(format!(
+                            "今日 {} 張 · {}（{}）",
+                            status.today_map_count,
+                            if status.zone_kind.is_combat() { "本圖" } else { "上圖" },
+                            if status.zone_name.is_empty() {
+                                "未知"
+                            } else {
+                                status.zone_name.as_str()
+                            }
+                        ));
+                    }
+
+                    // 最右側：淺玻璃展開按鈕
                     if header_vector_button(ui, HeaderIconKind::ExpandFull, "展開完整 HUD") {
                         events.toggle_mini_hud = true;
                     }
@@ -590,6 +738,7 @@ fn render_mini_capsule(
 fn render_mini_bar_line(
     ui: &mut Ui,
     value: Option<f64>,
+    empty_label: &str,
     threshold: i32,
     accent: Color32,
     enabled: bool,
@@ -597,34 +746,27 @@ fn render_mini_bar_line(
 ) {
     let op = master_op * if enabled { 1.0 } else { 0.45 };
     let (row_rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 14.0), Sense::hover());
     let p = ui.painter();
 
-    let text_w = 34.0_f32;
+    let text_w = 42.0_f32;
     let bar_w = (row_rect.width() - text_w - 6.0).max(40.0);
     let track = Rect::from_min_size(
-        Pos2::new(row_rect.left(), row_rect.center().y - 2.5),
-        Vec2::new(bar_w, 5.0),
+        Pos2::new(row_rect.left(), row_rect.center().y - 3.0),
+        Vec2::new(bar_w, 6.0),
     );
-    let cr = CornerRadius::same(2);
+    let cr = CornerRadius::same(3);
 
     p.rect_filled(
         track,
         cr,
-        Color32::from_rgba_unmultiplied(255, 255, 255, (30.0 * op) as u8),
+        css_rgba(255, 255, 255, (32.0 * op) as u8),
     );
 
     let frac = value.map(|v| (v / 100.0) as f32).unwrap_or(0.0).clamp(0.0, 1.0);
     if frac > 0.005 {
         let fw = (track.width() * frac).max(4.0).min(track.width());
-        let fill_rect = Rect::from_min_size(track.min, Vec2::new(fw, 5.0));
-        if enabled {
-            p.rect_filled(
-                fill_rect.expand2(Vec2::new(1.0, 1.5)),
-                CornerRadius::same(4),
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (60.0 * op) as u8),
-            );
-        }
+        let fill_rect = Rect::from_min_size(track.min, Vec2::new(fw, 6.0));
         let col = if enabled {
             with_alpha(accent, op)
         } else {
@@ -633,23 +775,26 @@ fn render_mini_bar_line(
         p.rect_filled(fill_rect, cr, col);
     }
 
-    // 門檻小刻度
+    // 2px 白色門檻刻度
     let tx = track.left() + track.width() * (threshold as f32 / 100.0).clamp(0.10, 0.90);
     p.rect_filled(
-        Rect::from_center_size(Pos2::new(tx, row_rect.center().y), Vec2::new(1.5, 9.0)),
+        Rect::from_center_size(Pos2::new(tx, row_rect.center().y), Vec2::new(2.0, 10.0)),
         CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(248, 250, 252, (190.0 * op) as u8),
+        css_rgba(248, 250, 252, (235.0 * op) as u8),
     );
 
-    let pct_str = match value {
-        Some(v) => format!("{:.0}%", v.clamp(0.0, 100.0)),
-        None => "--%".to_string(),
+    let (txt, col) = match value {
+        Some(v) => (
+            format!("{:.0}%", v.clamp(0.0, 100.0)),
+            with_alpha(TEXT_PRIMARY, op),
+        ),
+        None => (empty_label.to_string(), with_alpha(STATUS_IDLE_TEXT, op)),
     };
     p.text(
         Pos2::new(row_rect.right(), row_rect.center().y),
         Align2::RIGHT_CENTER,
-        pct_str,
-        FontId::proportional(11.0),
-        with_alpha(TEXT_PRIMARY, op),
+        txt,
+        FontId::monospace(10.5),
+        col,
     );
 }

@@ -27,10 +27,7 @@ use crate::ui::calibration_window::{
     show_calibration_viewport, CalibrationOutcome, CalibrationSession,
 };
 use crate::ui::fonts::configure_fonts;
-use crate::ui::overlay::{
-    compute_hud_status, render_overlay, FULL_HUD_HEIGHT, FULL_HUD_WIDTH, MINI_HUD_HEIGHT,
-    MINI_HUD_WIDTH,
-};
+use crate::ui::overlay::{compute_hud_status, render_overlay, target_hud_size};
 use crate::ui::settings_window::{show_settings_viewport, SettingsDraft};
 use crate::ui::theme::apply_dark_glass_theme;
 
@@ -81,11 +78,7 @@ impl AutoFlaskApp {
         let initial_tray = Self::make_tray_state(&config, true, &WorkerStatus::default());
         let tray = TrayService::start(initial_tray, repaint_tray);
 
-        let initial_size = if config.mini_hud {
-            Vec2::new(MINI_HUD_WIDTH, MINI_HUD_HEIGHT)
-        } else {
-            Vec2::new(FULL_HUD_WIDTH, FULL_HUD_HEIGHT)
-        };
+        let initial_size = target_hud_size(&config);
         let last_saved_pos = (config.overlay_x, config.overlay_y);
 
         Self {
@@ -321,6 +314,20 @@ impl eframe::App for AutoFlaskApp {
             self.config.master_enabled = !self.config.master_enabled;
             cfg_dirty = true;
         }
+        if events.toggle_only_combat_zone {
+            self.config.only_in_combat_zone = !self.config.only_in_combat_zone;
+            if let Some(d) = self.settings_draft.as_mut() {
+                d.only_in_combat_zone = self.config.only_in_combat_zone;
+            }
+            cfg_dirty = true;
+        }
+        if events.toggle_show_map_stats {
+            self.config.show_map_stats = !self.config.show_map_stats;
+            if let Some(d) = self.settings_draft.as_mut() {
+                d.show_map_stats = self.config.show_map_stats;
+            }
+            cfg_dirty = true;
+        }
         if events.toggle_mini_hud {
             self.config.mini_hud = !self.config.mini_hud;
             cfg_dirty = true;
@@ -365,7 +372,7 @@ impl eframe::App for AutoFlaskApp {
         // 6. 偏好設定視窗（校正中暫時隱藏）
         if self.calibration.is_none() {
             if let Some(mut draft) = self.settings_draft.take() {
-                let outcome = show_settings_viewport(ctx, &self.config, &mut draft);
+                let outcome = show_settings_viewport(ctx, &self.config, &status, &mut draft);
                 if outcome.save {
                     draft.apply_to(&mut self.config);
                     self.persist_and_sync();
@@ -429,16 +436,24 @@ impl eframe::App for AutoFlaskApp {
     }
 }
 
+/// 視窗圖示（64x64 RGBA，由 assets/app.ico 同源產生）。
+fn app_icon_data() -> egui::IconData {
+    const SIZE: u32 = 64;
+    static RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
+    egui::IconData {
+        rgba: RGBA.to_vec(),
+        width: SIZE,
+        height: SIZE,
+    }
+}
+
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let config_path = default_config_path();
     let config = load_config(&config_path);
-    let (init_w, init_h) = if config.mini_hud {
-        (MINI_HUD_WIDTH, MINI_HUD_HEIGHT)
-    } else {
-        (FULL_HUD_WIDTH, FULL_HUD_HEIGHT)
-    };
+    let init_size = target_hud_size(&config);
+    let (init_w, init_h) = (init_size.x, init_size.y);
     let (ox, oy) = clamp_overlay_pos(
         config.overlay_x,
         config.overlay_y,
@@ -454,7 +469,8 @@ fn main() -> eframe::Result<()> {
         .with_transparent(true)
         .with_always_on_top()
         .with_taskbar(false)
-        .with_resizable(false);
+        .with_resizable(false)
+        .with_icon(Arc::new(app_icon_data()));
 
     let options = eframe::NativeOptions {
         viewport,

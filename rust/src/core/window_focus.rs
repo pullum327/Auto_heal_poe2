@@ -1,5 +1,7 @@
 //! 前景視窗偵測與 POE2 遊戲視窗 ClientRect 追蹤（支援視窗拖曳與解析度自動跟隨）。
 
+use std::path::PathBuf;
+
 use crate::config::ScreenRect;
 
 const DEFAULT_GAME_PROCESSES: &[&str] = &[
@@ -56,7 +58,6 @@ pub fn matches_game_window(title: &str, process_name: &str) -> bool {
 mod win_focus {
     use super::*;
     use std::mem;
-    use std::path::Path;
     use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::System::Threading::{
@@ -66,6 +67,30 @@ mod win_focus {
         EnumWindows, GetClientRect, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
         GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     };
+
+    unsafe fn hwnd_process_exe_path(hwnd: HWND) -> Option<PathBuf> {
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut exe_buf = vec![0u16; 1024];
+        let mut size = exe_buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, exe_buf.as_mut_ptr(), &mut size) != 0;
+        CloseHandle(handle);
+        if !ok || size == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&exe_buf[..size as usize]);
+        Some(PathBuf::from(full))
+    }
 
     unsafe fn hwnd_matches_game(hwnd: HWND) -> bool {
         if hwnd.is_null() {
@@ -80,23 +105,9 @@ mod win_focus {
             String::new()
         };
 
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        let mut proc_name = String::new();
-        if pid != 0 {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if !handle.is_null() {
-                let mut exe_buf = vec![0u16; 1024];
-                let mut size = exe_buf.len() as u32;
-                if QueryFullProcessImageNameW(handle, 0, exe_buf.as_mut_ptr(), &mut size) != 0 {
-                    let full = String::from_utf16_lossy(&exe_buf[..size as usize]);
-                    if let Some(name) = Path::new(&full).file_name().and_then(|n| n.to_str()) {
-                        proc_name = name.to_string();
-                    }
-                }
-                CloseHandle(handle);
-            }
-        }
+        let proc_name = hwnd_process_exe_path(hwnd)
+            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+            .unwrap_or_default();
         matches_game_window(&title, &proc_name)
     }
 
@@ -165,10 +176,42 @@ mod win_focus {
     pub fn is_game_window_active() -> bool {
         unsafe { hwnd_matches_game(GetForegroundWindow()) }
     }
+
+    /// 取得執行中 POE2 主程式的完整路徑（用於自動定位同目錄下的 `logs\Client.txt`）。
+    pub fn find_game_exe_path() -> Option<PathBuf> {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if hwnd_matches_game(fg) {
+                if let Some(p) = hwnd_process_exe_path(fg) {
+                    return Some(p);
+                }
+            }
+
+            unsafe extern "system" fn enum_exe_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                if hwnd_matches_game(hwnd) {
+                    if let Some(p) = hwnd_process_exe_path(hwnd) {
+                        let out = &mut *(lparam as *mut Option<PathBuf>);
+                        *out = Some(p);
+                        return 0;
+                    }
+                }
+                1
+            }
+
+            let mut found: Option<PathBuf> = None;
+            EnumWindows(
+                Some(enum_exe_cb),
+                (&mut found as *mut Option<PathBuf>) as LPARAM,
+            );
+            found
+        }
+    }
 }
 
 #[cfg(windows)]
-pub use win_focus::{find_game_client_rect, foreground_game_client_rect, is_game_window_active};
+pub use win_focus::{
+    find_game_client_rect, find_game_exe_path, foreground_game_client_rect, is_game_window_active,
+};
 
 #[cfg(not(windows))]
 pub fn is_game_window_active() -> bool {
@@ -182,6 +225,11 @@ pub fn foreground_game_client_rect() -> Option<ScreenRect> {
 
 #[cfg(not(windows))]
 pub fn find_game_client_rect() -> Option<ScreenRect> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn find_game_exe_path() -> Option<PathBuf> {
     None
 }
 

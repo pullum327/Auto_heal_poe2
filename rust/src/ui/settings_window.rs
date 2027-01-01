@@ -1,16 +1,20 @@
-//! 偏好設定視窗 — 暗黑毛玻璃風格（與主 HUD 完全一致，僅回寫編輯欄位）。
+//! 偏好設定視窗 — 精簡毛玻璃 2.0（風格 3）：
+//! 深色槽位輸入框（#141820 + 右側內嵌單位）、雙欄緊湊格線、三欄熱鍵卡片、Client.txt 複製／開啟資料夾。
+
+use std::path::Path;
 
 use egui::{
-    Align, CentralPanel, Color32, Context, CornerRadius, Event, Frame, Key, Layout, Margin,
+    Align, CentralPanel, Color32, Context, CornerRadius, Event, Frame, Key, Layout, Margin, Rect,
     RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportBuilder, ViewportCommand,
     ViewportId,
 };
 
 use crate::config::AppConfig;
+use crate::services::worker::WorkerStatus;
 use crate::ui::theme::{
     dark_outline_button, dark_primary_button, header_vector_button, paint_dark_glass_window,
     paint_dark_glow_slider, paint_glow_switch, HeaderIconKind, ACCENT_HP, ACCENT_MP, BG_CARD_BASE,
-    BG_INPUT, BG_WINDOW_SOLID, BORDER_CARD, BORDER_WINDOW, DIVIDER_LINE, TEXT_MUTED, TEXT_PRIMARY,
+    BG_INPUT_SLOT, BG_WINDOW_SOLID, BORDER_CARD, DIVIDER_LINE, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY,
 };
 
@@ -34,12 +38,16 @@ pub struct SettingsDraft {
     pub poll_interval_ms: u64,
     pub moving_average_window: usize,
     pub require_game_focus: bool,
+    pub only_in_combat_zone: bool,
+    pub show_map_stats: bool,
+    pub client_log_path: String,
     pub hotkey_heal_toggle: String,
     pub hotkey_mana_toggle: String,
     pub hotkey_master_toggle: String,
     pub orb_radius_percent: f64,
     pub capturing: Option<CaptureField>,
     pub locate_feedback: String,
+    pub log_action_feedback: String,
 }
 
 impl SettingsDraft {
@@ -54,12 +62,16 @@ impl SettingsDraft {
             poll_interval_ms: cfg.poll_interval_ms,
             moving_average_window: cfg.moving_average_window,
             require_game_focus: cfg.require_game_focus,
+            only_in_combat_zone: cfg.only_in_combat_zone,
+            show_map_stats: cfg.show_map_stats,
+            client_log_path: cfg.client_log_path.clone(),
             hotkey_heal_toggle: cfg.hotkey_heal_toggle.clone(),
             hotkey_mana_toggle: cfg.hotkey_mana_toggle.clone(),
             hotkey_master_toggle: cfg.hotkey_master_toggle.clone(),
             orb_radius_percent: cfg.orb_radius_percent,
             capturing: None,
             locate_feedback: String::new(),
+            log_action_feedback: String::new(),
         }
     }
 
@@ -74,6 +86,9 @@ impl SettingsDraft {
         cfg.poll_interval_ms = self.poll_interval_ms;
         cfg.moving_average_window = self.moving_average_window;
         cfg.require_game_focus = self.require_game_focus;
+        cfg.only_in_combat_zone = self.only_in_combat_zone;
+        cfg.show_map_stats = self.show_map_stats;
+        cfg.client_log_path = self.client_log_path.trim().to_string();
         cfg.hotkey_heal_toggle = self.hotkey_heal_toggle.clone();
         cfg.hotkey_mana_toggle = self.hotkey_mana_toggle.clone();
         cfg.hotkey_master_toggle = self.hotkey_master_toggle.clone();
@@ -147,17 +162,48 @@ fn egui_key_to_name(key: Key) -> Option<&'static str> {
     }
 }
 
+fn open_log_folder(path_str: &str) -> bool {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    let target_dir = if p.is_file() {
+        p.parent().unwrap_or(p)
+    } else if p.is_dir() {
+        p
+    } else if let Some(parent) = p.parent().filter(|d| d.exists()) {
+        parent
+    } else {
+        return false;
+    };
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(target_dir)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target_dir;
+        false
+    }
+}
+
 pub fn show_settings_viewport(
     ctx: &Context,
     cfg: &AppConfig,
+    status: &WorkerStatus,
     draft: &mut SettingsDraft,
 ) -> SettingsOutcome {
     let mut outcome = SettingsOutcome::default();
 
     let builder = ViewportBuilder::default()
-        .with_title("POE2 Auto Flask — 設定")
-        .with_inner_size([456.0, 628.0])
-        .with_min_inner_size([432.0, 540.0])
+        .with_title("POE2 Auto Flask — 偏好設定")
+        .with_inner_size([520.0, 690.0])
+        .with_min_inner_size([468.0, 540.0])
         .with_decorations(false)
         .with_transparent(false)
         .with_always_on_top();
@@ -225,49 +271,60 @@ pub fn show_settings_viewport(
         CentralPanel::default()
             .frame(Frame::NONE.fill(BG_WINDOW_SOLID))
             .show(ctx, |ui| {
-                let panel_rect = ui.max_rect();
-                paint_dark_glass_window(ui.painter(), panel_rect, 0, true);
+                let win_rect = ui.max_rect();
+                paint_dark_glass_window(ui.painter(), win_rect, 12, true);
 
-                let drag_rect = egui::Rect::from_min_size(
-                    panel_rect.min,
-                    Vec2::new(panel_rect.width() - 48.0, 48.0),
-                );
-                let drag_resp = ui.interact(
-                    drag_rect,
-                    egui::Id::new("settings_drag_bar"),
-                    Sense::drag(),
-                );
-                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                }
-
-                let inner = panel_rect.shrink2(Vec2::new(18.0, 14.0));
+                let inner = win_rect.shrink2(Vec2::new(16.0, 14.0));
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
 
-                    // --- Header ---
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("POE2").size(15.0).strong().color(TEXT_PRIMARY));
-                        ui.label(RichText::new("偏好設定").size(13.0).color(TEXT_SECONDARY));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if header_vector_button(ui, HeaderIconKind::Close, "關閉") {
-                                outcome.close = true;
-                            }
-                        });
-                    });
+                    // --- 標題列（支援拖曳） ---
+                    let header_rect = ui
+                        .allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 28.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(RichText::new("POE2").size(15.5).strong().color(TEXT_PRIMARY));
+                                ui.label(RichText::new("偏好設定").size(12.5).color(TEXT_SECONDARY));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if header_vector_button(ui, HeaderIconKind::Close, "關閉設定") {
+                                        outcome.close = true;
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("精簡毛玻璃 2.0")
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+                            },
+                        )
+                        .response
+                        .rect;
+                    let drag = ui.interact(
+                        Rect::from_min_max(
+                            header_rect.min,
+                            egui::pos2(header_rect.right() - 32.0, header_rect.bottom()),
+                        ),
+                        egui::Id::new("settings_drag_bar"),
+                        Sense::drag(),
+                    );
+                    if drag.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
 
                     let (sep, _) =
                         ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
                     ui.painter().rect_filled(sep, CornerRadius::ZERO, DIVIDER_LINE);
 
-                    let scroll_h = (ui.available_height() - 48.0).max(200.0);
+                    let scroll_h = (ui.available_height() - 44.0).max(160.0);
                     ScrollArea::vertical()
                         .max_height(scroll_h)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
 
-                            // 區塊 1：球體定位與偵測曲線
+                            // --- 區塊 1：球體定位與偵測曲線 ---
                             dark_section_card(ui, "球體定位與偵測曲線", |ui| {
                                 let life_tag = orb_calib_badge(
                                     cfg.life_orb_rel.is_some(),
@@ -279,132 +336,275 @@ pub fn show_settings_viewport(
                                     cfg.mana_profile_rgb.is_some(),
                                     cfg.mana_orb_rect.is_some(),
                                 );
+                                ui.label(
+                                    RichText::new(format!("生命：{life_tag}  ·  魔力：{mana_tag}"))
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                );
+
+                                // 單排三鈕（一鍵自動定位 + 手動校正生命球 + 手動校正魔力球）
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("生命：{life_tag}"))
-                                            .size(11.0)
-                                            .color(TEXT_SECONDARY),
-                                    );
-                                    ui.label(RichText::new("·").size(11.0).color(TEXT_MUTED));
-                                    ui.label(
-                                        RichText::new(format!("魔力：{mana_tag}"))
-                                            .size(11.0)
-                                            .color(TEXT_SECONDARY),
-                                    );
-                                });
-
-                                if dark_primary_button(
-                                    ui,
-                                    "一鍵自動定位（POE2 滿血滿魔時按此）",
-                                    ui.available_width(),
-                                ) {
-                                    outcome.auto_locate = true;
-                                }
-
-                                if !draft.locate_feedback.is_empty() {
-                                    Frame::NONE
-                                        .fill(Color32::from_rgba_unmultiplied(59, 130, 246, 28))
-                                        .stroke(Stroke::new(
-                                            1.0_f32,
-                                            Color32::from_rgba_unmultiplied(59, 130, 246, 95),
-                                        ))
-                                        .corner_radius(CornerRadius::same(7))
-                                        .inner_margin(Margin::symmetric(10, 6))
-                                        .show(ui, |ui| {
-                                            ui.set_min_width(ui.available_width());
-                                            ui.label(
-                                                RichText::new(&draft.locate_feedback)
-                                                    .size(11.0)
-                                                    .color(Color32::from_rgb(147, 197, 253)),
-                                            );
-                                        });
-                                }
-
-                                ui.horizontal(|ui| {
-                                    let btn_w = (ui.available_width() - 8.0) * 0.5;
-                                    if dark_outline_button(ui, "手動校正生命球", btn_w, Some(ACCENT_HP)) {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let avail = ui.available_width();
+                                    let manual_w = 126.0_f32;
+                                    let auto_w = (avail - manual_w * 2.0 - 12.0).max(110.0);
+                                    if dark_primary_button(ui, "一鍵自動定位", auto_w) {
+                                        outcome.auto_locate = true;
+                                    }
+                                    if dark_outline_button(ui, "手動校正生命球", manual_w, Some(ACCENT_HP)) {
                                         outcome.calibrate_life = true;
                                     }
-                                    if dark_outline_button(ui, "手動校正魔力球", btn_w, Some(ACCENT_MP)) {
+                                    if dark_outline_button(ui, "手動校正魔力球", manual_w, Some(ACCENT_MP)) {
                                         outcome.calibrate_mana = true;
                                     }
                                 });
 
-                                number_row_f64(
+                                if !draft.locate_feedback.is_empty() {
+                                    Frame::NONE
+                                        .fill(Color32::from_rgba_unmultiplied(59, 130, 246, 26))
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            Color32::from_rgba_unmultiplied(59, 130, 246, 90),
+                                        ))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(10, 6))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(&draft.locate_feedback)
+                                                    .size(11.5)
+                                                    .color(Color32::from_rgb(191, 219, 254)),
+                                            );
+                                        });
+                                }
+
+                                slot_f64_row(
                                     ui,
                                     "預設球體半徑",
                                     &mut draft.orb_radius_percent,
                                     5.0..=12.0,
-                                    0.5,
-                                    " %",
+                                    0.25,
+                                    "%",
+                                    112.0,
                                 );
                             });
 
-                            // 區塊 2：藥水觸發條件
+                            // --- 區塊 2：藥水觸發條件（雙欄緊湊深色槽位＋發光門檻滑桿＋開關） ---
                             dark_section_card(ui, "藥水觸發條件", |ui| {
-                                key_row(
-                                    ui,
-                                    "補血按鍵",
-                                    &draft.heal_key,
-                                    draft.capturing == Some(CaptureField::HealKey),
-                                    || draft.capturing = Some(CaptureField::HealKey),
-                                );
-                                key_row(
-                                    ui,
-                                    "補魔按鍵",
-                                    &draft.mana_key,
-                                    draft.capturing == Some(CaptureField::ManaKey),
-                                    || draft.capturing = Some(CaptureField::ManaKey),
-                                );
+                                let col_gap = 12.0_f32;
+                                let col_w = (ui.available_width() - col_gap) * 0.5;
+
+                                // 第 1 列：補血按鍵 | 補魔按鍵
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = col_gap;
+                                    ui.allocate_ui(Vec2::new(col_w, 28.0), |ui| {
+                                        slot_key_row(
+                                            ui,
+                                            "補血按鍵",
+                                            &draft.heal_key,
+                                            draft.capturing == Some(CaptureField::HealKey),
+                                            || draft.capturing = Some(CaptureField::HealKey),
+                                        );
+                                    });
+                                    ui.allocate_ui(Vec2::new(col_w, 28.0), |ui| {
+                                        slot_key_row(
+                                            ui,
+                                            "補魔按鍵",
+                                            &draft.mana_key,
+                                            draft.capturing == Some(CaptureField::ManaKey),
+                                            || draft.capturing = Some(CaptureField::ManaKey),
+                                        );
+                                    });
+                                });
+
+                                // 第 2 列：補血冷卻 | 補魔冷卻
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = col_gap;
+                                    ui.allocate_ui(Vec2::new(col_w, 28.0), |ui| {
+                                        slot_f64_row(
+                                            ui,
+                                            "補血冷卻",
+                                            &mut draft.heal_cooldown,
+                                            0.25..=5.0,
+                                            0.05,
+                                            "s",
+                                            104.0,
+                                        );
+                                    });
+                                    ui.allocate_ui(Vec2::new(col_w, 28.0), |ui| {
+                                        slot_f64_row(
+                                            ui,
+                                            "補魔冷卻",
+                                            &mut draft.mana_cooldown,
+                                            0.25..=5.0,
+                                            0.05,
+                                            "s",
+                                            104.0,
+                                        );
+                                    });
+                                });
+
+                                // 第 3 列：輪詢間隔 | 移動平均
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = col_gap;
+                                    ui.allocate_ui(Vec2::new(col_w, 28.0), |ui| {
+                                        slot_u64_row(
+                                            ui,
+                                            "輪詢間隔",
+                                            &mut draft.poll_interval_ms,
+                                            30..=500,
+                                            10.0,
+                                            "ms",
+                                            104.0,
+                                        );
+                                    });
+                                    ui.allocate_ui(Vec2::new(col_w, 28.0), |ui| {
+                                        slot_usize_row(
+                                            ui,
+                                            "移動平均",
+                                            &mut draft.moving_average_window,
+                                            1..=15,
+                                            1.0,
+                                            "幀",
+                                            104.0,
+                                        );
+                                    });
+                                });
 
                                 ui.add_space(2.0);
                                 slider_row(ui, "補血門檻", &mut draft.heal_threshold, ACCENT_HP);
                                 slider_row(ui, "補魔門檻", &mut draft.mana_threshold, ACCENT_MP);
 
-                                ui.add_space(2.0);
-                                number_row_f64(ui, "補血冷卻", &mut draft.heal_cooldown, 0.25..=5.0, 0.05, " s");
-                                number_row_f64(ui, "補魔冷卻", &mut draft.mana_cooldown, 0.25..=5.0, 0.05, " s");
-                                number_row_u64(ui, "輪詢間隔", &mut draft.poll_interval_ms, 30..=500, 10.0, " ms");
-                                number_row_usize(ui, "移動平均", &mut draft.moving_average_window, 1..=15, 1.0, " 幀");
+                                // 分隔線 + 三個語意開關
+                                let (tsep, _) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 1.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(tsep, CornerRadius::ZERO, DIVIDER_LINE);
 
-                                ui.add_space(2.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("僅在 POE2 前景時觸發（防止 Alt+Tab 誤按）")
-                                            .size(12.0)
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if paint_glow_switch(ui, draft.require_game_focus, ACCENT_MP, 1.0) {
-                                            draft.require_game_focus = !draft.require_game_focus;
-                                        }
-                                    });
-                                });
+                                toggle_option_row(
+                                    ui,
+                                    "僅在 POE2 前景時觸發（防止 Alt+Tab 誤按）",
+                                    &mut draft.require_game_focus,
+                                );
+                                toggle_option_row(
+                                    ui,
+                                    "僅在刷圖／戰鬥地圖啟用（藏身處／城鎮自動暫停）",
+                                    &mut draft.only_in_combat_zone,
+                                );
+                                toggle_option_row(
+                                    ui,
+                                    "顯示本張圖計時與今日刷圖數（主浮層＋Mini HUD）",
+                                    &mut draft.show_map_stats,
+                                );
                             });
 
-                            // 區塊 3：全域熱鍵
-                            dark_section_card(ui, "全域熱鍵（支援 Ctrl / Alt / Shift 組合鍵）", |ui| {
-                                key_row(
-                                    ui,
-                                    "補血開關",
-                                    &draft.hotkey_heal_toggle,
-                                    draft.capturing == Some(CaptureField::HotkeyHeal),
-                                    || draft.capturing = Some(CaptureField::HotkeyHeal),
-                                );
-                                key_row(
-                                    ui,
-                                    "補魔開關",
-                                    &draft.hotkey_mana_toggle,
-                                    draft.capturing == Some(CaptureField::HotkeyMana),
-                                    || draft.capturing = Some(CaptureField::HotkeyMana),
-                                );
-                                key_row(
-                                    ui,
-                                    "全域暫停",
-                                    &draft.hotkey_master_toggle,
-                                    draft.capturing == Some(CaptureField::HotkeyMaster),
-                                    || draft.capturing = Some(CaptureField::HotkeyMaster),
-                                );
+                            // --- 區塊 3：Client.txt 路徑與全域熱鍵（單行截斷＋複製/開啟＋三欄熱鍵卡） ---
+                            dark_section_card(ui, "Client.txt 路徑與全域熱鍵", |ui| {
+                                let effective_path = if !draft.client_log_path.trim().is_empty() {
+                                    draft.client_log_path.trim().to_string()
+                                } else {
+                                    status.client_log_path.clone().unwrap_or_default()
+                                };
+
+                                ui.label(RichText::new("Client.txt 路徑（留空自動偵測）").size(11.5).color(TEXT_SECONDARY));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let btn_w = 50.0_f32;
+                                    let edit_w = (ui.available_width() - btn_w * 2.0 - 12.0).max(120.0);
+
+                                    let hint = if let Some(det) = &status.client_log_path {
+                                        det.as_str()
+                                    } else {
+                                        "自動從 POE2 目錄偵測 logs\\Client.txt"
+                                    };
+                                    Frame::NONE
+                                        .fill(BG_INPUT_SLOT)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_CARD))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(8, 4))
+                                        .show(ui, |ui| {
+                                            ui.set_width(edit_w - 18.0);
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut draft.client_log_path)
+                                                    .frame(false)
+                                                    .font(egui::TextStyle::Monospace)
+                                                    .hint_text(hint)
+                                                    .desired_width(f32::INFINITY),
+                                            );
+                                        });
+
+                                    if dark_outline_button(ui, "複製", btn_w, None) {
+                                        if !effective_path.is_empty() {
+                                            ctx.copy_text(effective_path.clone());
+                                            draft.log_action_feedback = "已複製 Client.txt 路徑".to_string();
+                                        } else {
+                                            draft.log_action_feedback = "尚未偵測到路徑".to_string();
+                                        }
+                                    }
+                                    if dark_outline_button(ui, "開啟", btn_w, None) {
+                                        if open_log_folder(&effective_path) {
+                                            draft.log_action_feedback = "已開啟 logs 資料夾".to_string();
+                                        } else {
+                                            draft.log_action_feedback = "找不到對應資料夾".to_string();
+                                        }
+                                    }
+                                });
+
+                                let zone_hint = if !draft.log_action_feedback.is_empty() {
+                                    format!(
+                                        "{}  ·  目前區域：{}",
+                                        draft.log_action_feedback,
+                                        if status.zone_name.is_empty() {
+                                            "偵測中"
+                                        } else {
+                                            status.zone_name.as_str()
+                                        }
+                                    )
+                                } else if status.client_log_path.is_some() {
+                                    format!(
+                                        "目前區域：{}  ·  今日已刷 {} 張",
+                                        if status.zone_name.is_empty() {
+                                            "偵測中"
+                                        } else {
+                                            status.zone_name.as_str()
+                                        },
+                                        status.today_map_count
+                                    )
+                                } else {
+                                    "尚未自動偵測到 Client.txt（啟動 POE2 後會自動鎖定）".to_string()
+                                };
+                                ui.label(RichText::new(zone_hint).size(10.5).color(TEXT_MUTED));
+
+                                ui.add_space(2.0);
+                                // 三欄熱鍵卡片（補血開關 | 補魔開關 | 全域暫停）
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let card_w = (ui.available_width() - 16.0) / 3.0;
+                                    hotkey_card(
+                                        ui,
+                                        card_w,
+                                        "補血開關",
+                                        &draft.hotkey_heal_toggle,
+                                        draft.capturing == Some(CaptureField::HotkeyHeal),
+                                        || draft.capturing = Some(CaptureField::HotkeyHeal),
+                                    );
+                                    hotkey_card(
+                                        ui,
+                                        card_w,
+                                        "補魔開關",
+                                        &draft.hotkey_mana_toggle,
+                                        draft.capturing == Some(CaptureField::HotkeyMana),
+                                        || draft.capturing = Some(CaptureField::HotkeyMana),
+                                    );
+                                    hotkey_card(
+                                        ui,
+                                        card_w,
+                                        "全域暫停",
+                                        &draft.hotkey_master_toggle,
+                                        draft.capturing == Some(CaptureField::HotkeyMaster),
+                                        || draft.capturing = Some(CaptureField::HotkeyMaster),
+                                    );
+                                });
                             });
                         });
 
@@ -413,11 +613,12 @@ pub fn show_settings_viewport(
                     ui.painter().rect_filled(fsep, CornerRadius::ZERO, DIVIDER_LINE);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if dark_primary_button(ui, "儲存設定", 96.0) {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if dark_primary_button(ui, "儲存設定", 92.0) {
                             outcome.save = true;
                             outcome.close = true;
                         }
-                        if dark_outline_button(ui, "取消", 76.0, None) {
+                        if dark_outline_button(ui, "取消", 74.0, None) {
                             outcome.close = true;
                         }
                     });
@@ -444,27 +645,54 @@ fn dark_section_card(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui
     Frame::NONE
         .fill(BG_CARD_BASE)
         .stroke(Stroke::new(1.0_f32, BORDER_CARD))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(14, 12))
+        .corner_radius(CornerRadius::same(11))
+        .inner_margin(Margin::symmetric(13, 9))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            ui.label(RichText::new(title).size(11.5).strong().color(TEXT_SECONDARY));
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.5);
+            ui.label(
+                RichText::new(title)
+                    .size(12.0)
+                    .strong()
+                    .color(Color32::from_rgb(226, 232, 240)),
+            );
             add_contents(ui);
         });
 }
 
+fn toggle_option_row(ui: &mut Ui, label: &str, val: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(label)
+                .size(12.0)
+                .color(Color32::from_rgb(203, 213, 225)),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if paint_glow_switch(ui, *val, ACCENT_MP, 1.0) {
+                *val = !*val;
+            }
+        });
+    });
+}
+
 fn slider_row(ui: &mut Ui, label: &str, val: &mut i32, accent: Color32) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.5).color(TEXT_SECONDARY));
+        ui.label(RichText::new(label).size(11.5).color(TEXT_SECONDARY));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(format!("{val}%")).size(12.5).strong().color(accent));
+            ui.label(
+                RichText::new(format!("{val}%"))
+                    .size(12.0)
+                    .monospace()
+                    .strong()
+                    .color(accent),
+            );
         });
     });
     paint_dark_glow_slider(ui, val, 10, 90, accent);
 }
 
-fn key_row(
+/// 風格 3 深色槽位按鍵輸入（左側按鍵字樣，右側內嵌 `KEY` 單位）。
+fn slot_key_row(
     ui: &mut Ui,
     label: &str,
     current_key: &str,
@@ -472,131 +700,212 @@ fn key_row(
     on_start: impl FnOnce(),
 ) {
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(92.0, 28.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.label(RichText::new(label).size(12.0).color(TEXT_SECONDARY));
-            },
-        );
-        let btn_w = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(btn_w, 28.0), Sense::click());
-        let cr = CornerRadius::same(6);
-        let (bg, border, fg, text) = if capturing {
-            (
-                Color32::from_rgba_unmultiplied(59, 130, 246, 38),
-                Stroke::new(1.5_f32, ACCENT_MP),
-                Color32::from_rgb(147, 197, 253),
-                "請按下按鍵… (Esc 取消)".to_string(),
-            )
-        } else if resp.hovered() {
-            (
-                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
-                Stroke::new(1.0_f32, ACCENT_MP),
-                TEXT_PRIMARY,
-                current_key.to_ascii_uppercase(),
-            )
-        } else {
-            (
-                BG_INPUT,
-                Stroke::new(1.0_f32, BORDER_WINDOW),
-                TEXT_PRIMARY,
-                current_key.to_ascii_uppercase(),
-            )
-        };
-        let painter = ui.painter();
-        painter.rect_filled(rect, cr, bg);
-        painter.rect_stroke(rect, cr, border, StrokeKind::Inside);
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            text,
-            egui::FontId::proportional(12.0),
-            fg,
-        );
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if resp.clicked() {
-            on_start();
-        }
+        ui.label(RichText::new(label).size(12.0).color(TEXT_SECONDARY));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let slot_w = 104.0_f32;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(slot_w, 26.0), Sense::click());
+            let cr = CornerRadius::same(6);
+            let (bg, border, fg, text) = if capturing {
+                (
+                    Color32::from_rgba_unmultiplied(59, 130, 246, 36),
+                    Stroke::new(1.4_f32, ACCENT_MP),
+                    Color32::from_rgb(147, 197, 253),
+                    "按下按鍵…".to_string(),
+                )
+            } else if resp.hovered() {
+                (
+                    Color32::from_rgb(28, 34, 46),
+                    Stroke::new(1.0_f32, ACCENT_MP),
+                    TEXT_PRIMARY,
+                    current_key.to_ascii_uppercase(),
+                )
+            } else {
+                (
+                    BG_INPUT_SLOT,
+                    Stroke::new(1.0_f32, BORDER_CARD),
+                    TEXT_PRIMARY,
+                    current_key.to_ascii_uppercase(),
+                )
+            };
+
+            let p = ui.painter();
+            p.rect_filled(rect, cr, bg);
+            p.rect_stroke(rect, cr, border, StrokeKind::Inside);
+            p.text(
+                egui::pos2(rect.left() + 9.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                text,
+                egui::FontId::monospace(12.0),
+                fg,
+            );
+            if !capturing {
+                p.text(
+                    egui::pos2(rect.right() - 8.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    "KEY",
+                    egui::FontId::monospace(10.0),
+                    TEXT_MUTED,
+                );
+            }
+
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                on_start();
+            }
+        });
     });
 }
 
-fn number_row_f64(
+/// 風格 3 通用深色槽位外殼（#141820 + border-white/10 + 右側內嵌單位）。
+fn dark_slot_frame(
+    ui: &mut Ui,
+    label: &str,
+    unit: &str,
+    slot_w: f32,
+    add_widget: impl FnOnce(&mut Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(TEXT_SECONDARY));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            Frame::NONE
+                .fill(BG_INPUT_SLOT)
+                .stroke(Stroke::new(1.0_f32, BORDER_CARD))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.set_width((slot_w - 16.0).max(52.0));
+                    ui.set_height(20.0);
+                    // 明確切回 left_to_right：左邊白字數值、右邊淡灰內嵌單位
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.scope(|ui| {
+                            let v = ui.visuals_mut();
+                            v.override_text_color = Some(TEXT_PRIMARY);
+                            v.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                            v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                            v.widgets.inactive.bg_stroke = Stroke::NONE;
+                            v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+                            v.widgets.hovered.bg_fill = Color32::TRANSPARENT;
+                            v.widgets.hovered.weak_bg_fill = Color32::TRANSPARENT;
+                            v.widgets.hovered.bg_stroke = Stroke::NONE;
+                            v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+                            add_widget(ui);
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(unit).size(10.5).monospace().color(TEXT_MUTED));
+                        });
+                    });
+                });
+        });
+    });
+}
+
+fn slot_f64_row(
     ui: &mut Ui,
     label: &str,
     val: &mut f64,
     range: std::ops::RangeInclusive<f64>,
     step: f64,
-    suffix: &str,
+    unit: &str,
+    slot_w: f32,
 ) {
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(92.0, 26.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.label(RichText::new(label).size(12.0).color(TEXT_SECONDARY));
-            },
-        );
+    dark_slot_frame(ui, label, unit, slot_w, |ui| {
         ui.add(
             egui::DragValue::new(val)
                 .range(range)
                 .speed(step)
-                .fixed_decimals(2)
-                .suffix(suffix),
+                .fixed_decimals(2),
         );
     });
 }
 
-fn number_row_u64(
+fn slot_u64_row(
     ui: &mut Ui,
     label: &str,
     val: &mut u64,
     range: std::ops::RangeInclusive<u64>,
     step: f64,
-    suffix: &str,
+    unit: &str,
+    slot_w: f32,
 ) {
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(92.0, 26.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.label(RichText::new(label).size(12.0).color(TEXT_SECONDARY));
-            },
-        );
-        ui.add(
-            egui::DragValue::new(val)
-                .range(range)
-                .speed(step)
-                .suffix(suffix),
-        );
+    dark_slot_frame(ui, label, unit, slot_w, |ui| {
+        ui.add(egui::DragValue::new(val).range(range).speed(step));
     });
 }
 
-fn number_row_usize(
+fn slot_usize_row(
     ui: &mut Ui,
     label: &str,
     val: &mut usize,
     range: std::ops::RangeInclusive<usize>,
     step: f64,
-    suffix: &str,
+    unit: &str,
+    slot_w: f32,
 ) {
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(92.0, 26.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.label(RichText::new(label).size(12.0).color(TEXT_SECONDARY));
-            },
-        );
-        ui.add(
-            egui::DragValue::new(val)
-                .range(range)
-                .speed(step)
-                .suffix(suffix),
-        );
+    dark_slot_frame(ui, label, unit, slot_w, |ui| {
+        ui.add(egui::DragValue::new(val).range(range).speed(step));
     });
+}
+
+/// 風格 3 三欄置中熱鍵卡片（上：淡灰標籤，下：粗體等寬熱鍵；點擊錄製）。
+fn hotkey_card(
+    ui: &mut Ui,
+    width: f32,
+    label: &str,
+    current_key: &str,
+    capturing: bool,
+    on_start: impl FnOnce(),
+) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 46.0), Sense::click());
+    let cr = CornerRadius::same(7);
+    let (bg, border, key_color, key_text) = if capturing {
+        (
+            Color32::from_rgba_unmultiplied(59, 130, 246, 36),
+            Stroke::new(1.4_f32, ACCENT_MP),
+            Color32::from_rgb(147, 197, 253),
+            "按下按鍵…".to_string(),
+        )
+    } else if resp.hovered() {
+        (
+            Color32::from_rgb(28, 34, 46),
+            Stroke::new(1.0_f32, ACCENT_MP),
+            Color32::WHITE,
+            current_key.to_ascii_uppercase(),
+        )
+    } else {
+        (
+            BG_INPUT_SLOT,
+            Stroke::new(1.0_f32, BORDER_CARD),
+            TEXT_PRIMARY,
+            current_key.to_ascii_uppercase(),
+        )
+    };
+
+    let p = ui.painter();
+    p.rect_filled(rect, cr, bg);
+    p.rect_stroke(rect, cr, border, StrokeKind::Inside);
+    p.text(
+        egui::pos2(rect.center().x, rect.top() + 14.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(10.5),
+        TEXT_SECONDARY,
+    );
+    p.text(
+        egui::pos2(rect.center().x, rect.bottom() - 14.0),
+        egui::Align2::CENTER_CENTER,
+        key_text,
+        egui::FontId::monospace(12.5),
+        key_color,
+    );
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        on_start();
+    }
 }
 
 #[cfg(test)]

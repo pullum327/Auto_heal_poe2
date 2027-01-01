@@ -30,6 +30,9 @@ pub struct AppConfig {
     pub poll_interval_ms: u64,
     pub moving_average_window: usize,
     pub require_game_focus: bool,
+    pub only_in_combat_zone: bool,
+    pub show_map_stats: bool,
+    pub client_log_path: String,
     pub hotkey_heal_toggle: String,
     pub hotkey_mana_toggle: String,
     pub hotkey_master_toggle: String,
@@ -63,6 +66,9 @@ impl Default for AppConfig {
             poll_interval_ms: 80,
             moving_average_window: 5,
             require_game_focus: true,
+            only_in_combat_zone: true,
+            show_map_stats: true,
+            client_log_path: String::new(),
             hotkey_heal_toggle: "f6".to_string(),
             hotkey_mana_toggle: "f7".to_string(),
             hotkey_master_toggle: "f8".to_string(),
@@ -223,6 +229,9 @@ fn parse_config_tolerant(raw_value: &serde_json::Value) -> AppConfig {
     if let Some(v) = de(obj, "poll_interval_ms") { cfg.poll_interval_ms = v; }
     if let Some(v) = de(obj, "moving_average_window") { cfg.moving_average_window = v; }
     if let Some(v) = de(obj, "require_game_focus") { cfg.require_game_focus = v; }
+    if let Some(v) = de(obj, "only_in_combat_zone") { cfg.only_in_combat_zone = v; }
+    if let Some(v) = de(obj, "show_map_stats") { cfg.show_map_stats = v; }
+    if let Some(v) = de(obj, "client_log_path") { cfg.client_log_path = v; }
     if let Some(v) = de(obj, "hotkey_heal_toggle") { cfg.hotkey_heal_toggle = v; }
     if let Some(v) = de(obj, "hotkey_mana_toggle") { cfg.hotkey_mana_toggle = v; }
     if let Some(v) = de(obj, "hotkey_master_toggle") { cfg.hotkey_master_toggle = v; }

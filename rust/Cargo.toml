@@ -1,6 +1,6 @@
 [package]
 name = "poe2_auto_flask"
-version = "2.0.1"
+version = "2.1.0"
 edition = "2021"
 description = "POE2 Auto Flask — Rust + egui Dark Glass HUD"
 

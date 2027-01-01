@@ -13,6 +13,7 @@ use crate::core::potion_controller::PotionController;
 use crate::core::window_focus::{
     find_game_client_rect, foreground_game_client_rect, is_game_window_active,
 };
+use crate::services::zone_watcher::{ZoneKind, ZoneWatcher};
 
 #[derive(Debug, Clone, Default)]
 pub struct WorkerStatus {
@@ -21,11 +22,18 @@ pub struct WorkerStatus {
     pub blocked: bool,
     pub game_active: bool,
     pub message: String,
+    pub zone_kind: ZoneKind,
+    pub zone_name: String,
+    pub is_loading: bool,
+    pub current_map_elapsed_secs: Option<u64>,
+    pub today_map_count: u32,
+    pub client_log_path: Option<String>,
     pub last_heal_fire: Option<Instant>,
     pub last_mana_fire: Option<Instant>,
 }
 
-/// 依已啟用功能組合狀態訊息；回傳 (訊息, 是否阻擋觸發)。
+/// 依已啟用功能與區域狀態組合狀態訊息；回傳 (訊息, 是否阻擋觸發)。
+#[allow(clippy::too_many_arguments)]
 pub fn build_status(
     cfg: &AppConfig,
     life_calibrated: bool,
@@ -33,9 +41,44 @@ pub fn build_status(
     mana_calibrated: bool,
     mana_anomaly: bool,
     game_active: bool,
+    zone_kind: ZoneKind,
+    zone_name: &str,
+    is_loading: bool,
 ) -> (String, bool) {
     if !game_active && (cfg.heal_enabled || cfg.mana_enabled) {
         return ("等待進入 POE2 視窗".to_string(), true);
+    }
+
+    if is_loading && (cfg.heal_enabled || cfg.mana_enabled) {
+        let msg = if zone_name.is_empty() {
+            "載入地圖中（自動暫停）".to_string()
+        } else {
+            format!("載入地圖中 · {zone_name}")
+        };
+        return (msg, true);
+    }
+
+    if cfg.only_in_combat_zone && !zone_kind.is_combat() && (cfg.heal_enabled || cfg.mana_enabled) {
+        let msg = match zone_kind {
+            ZoneKind::Hideout => {
+                if zone_name.is_empty() {
+                    "藏身處暫停（進圖自動開啟）".to_string()
+                } else {
+                    format!("藏身處暫停 · {zone_name}（進圖自動開啟）")
+                }
+            }
+            ZoneKind::Town => {
+                if zone_name.is_empty() {
+                    "城鎮暫停（進圖自動開啟）".to_string()
+                } else {
+                    format!("城鎮暫停 · {zone_name}（進圖自動開啟）")
+                }
+            }
+            ZoneKind::Menu => "選角／登入畫面暫停".to_string(),
+            ZoneKind::Unknown => "等待偵測地圖（請確認 Client.txt）".to_string(),
+            ZoneKind::Combat => unreachable!(),
+        };
+        return (msg, true);
     }
 
     let mut parts: Vec<&'static str> = Vec::new();
@@ -56,9 +99,15 @@ pub fn build_status(
     (parts.join(" · "), blocked)
 }
 
-fn orb_ready_for_trigger(master_enabled: bool, orb_enabled: bool, detector: &OrbDetector) -> bool {
+fn orb_ready_for_trigger(
+    master_enabled: bool,
+    orb_enabled: bool,
+    zone_allowed: bool,
+    detector: &OrbDetector,
+) -> bool {
     master_enabled
         && orb_enabled
+        && zone_allowed
         && detector.is_calibrated()
         && !detector.anomaly_detected()
         && detector.is_last_frame_valid()
@@ -111,6 +160,7 @@ impl PotionWorker {
             let mut mana = OrbDetector::new(OrbType::Mana);
             let mut heal_ctrl = PotionController::new(45.0, 1.0);
             let mut mana_ctrl = PotionController::new(45.0, 1.0);
+            let mut zone_watcher = ZoneWatcher::new();
             let mut applied_ver = 0u64;
             let mut cached_cfg = AppConfig::default();
             let mut last_heal_fire: Option<Instant> = None;
@@ -151,6 +201,20 @@ impl PotionWorker {
                     (true, find_game_client_rect())
                 };
 
+                // 增量輪詢 POE2 Client.txt 取得目前區域、讀圖狀態與刷圖統計
+                let zone_state = zone_watcher.poll(&cached_cfg.client_log_path).clone();
+                let zone_kind = zone_state.kind;
+                let zone_name = zone_state.friendly_name();
+                let is_loading = zone_state.is_loading;
+                let current_map_elapsed_secs = zone_state.current_map_elapsed_secs;
+                let today_map_count = zone_state.today_map_count;
+                let client_log_path = zone_state
+                    .log_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let zone_allowed =
+                    !is_loading && (!cached_cfg.only_in_combat_zone || zone_kind.is_combat());
+
                 // 動態依 POE2 視窗位置與解析度解析球體座標（視窗移動/縮放自動跟隨）
                 let life_rect = resolve_orb_rect(OrbType::Life, &cached_cfg, game_client_rect);
                 let mana_rect = resolve_orb_rect(OrbType::Mana, &cached_cfg, game_client_rect);
@@ -158,6 +222,8 @@ impl PotionWorker {
                 mana.set_rect(mana_rect);
 
                 let new_status = if !game_active {
+                    heal_ctrl.reset_zero_lock();
+                    mana_ctrl.reset_zero_lock();
                     let (msg, blocked) = build_status(
                         &cached_cfg,
                         life.is_calibrated(),
@@ -165,6 +231,9 @@ impl PotionWorker {
                         mana.is_calibrated(),
                         mana.anomaly_detected(),
                         false,
+                        zone_kind,
+                        &zone_name,
+                        is_loading,
                     );
                     WorkerStatus {
                         hp: None,
@@ -172,6 +241,12 @@ impl PotionWorker {
                         blocked,
                         game_active: false,
                         message: msg,
+                        zone_kind,
+                        zone_name,
+                        is_loading,
+                        current_map_elapsed_secs,
+                        today_map_count,
+                        client_log_path,
                         last_heal_fire,
                         last_mana_fire,
                     }
@@ -185,18 +260,28 @@ impl PotionWorker {
                         mana.is_calibrated(),
                         mana.anomaly_detected(),
                         true,
+                        zone_kind,
+                        &zone_name,
+                        is_loading,
                     );
 
                     let heal_ready = orb_ready_for_trigger(
                         cached_cfg.master_enabled,
                         cached_cfg.heal_enabled,
+                        zone_allowed,
                         &life,
                     );
                     let mana_ready = orb_ready_for_trigger(
                         cached_cfg.master_enabled,
                         cached_cfg.mana_enabled,
+                        zone_allowed,
                         &mana,
                     );
+
+                    if !zone_allowed {
+                        heal_ctrl.reset_zero_lock();
+                        mana_ctrl.reset_zero_lock();
+                    }
 
                     if heal_ready {
                         if let Some(hp_val) = hp {
@@ -204,6 +289,8 @@ impl PotionWorker {
                                 last_heal_fire = Some(Instant::now());
                             }
                         }
+                    } else if let Some(hp_val) = hp {
+                        heal_ctrl.observe_fill(hp_val);
                     }
 
                     if mana_ready {
@@ -212,6 +299,8 @@ impl PotionWorker {
                                 last_mana_fire = Some(Instant::now());
                             }
                         }
+                    } else if let Some(mp_val) = mp {
+                        mana_ctrl.observe_fill(mp_val);
                     }
 
                     WorkerStatus {
@@ -220,6 +309,12 @@ impl PotionWorker {
                         blocked,
                         game_active: true,
                         message: msg,
+                        zone_kind,
+                        zone_name,
+                        is_loading,
+                        current_map_elapsed_secs,
+                        today_map_count,
+                        client_log_path,
                         last_heal_fire,
                         last_mana_fire,
                     }
@@ -299,7 +394,17 @@ mod tests {
     #[test]
     fn test_build_status_waiting_for_game() {
         let cfg = AppConfig::default();
-        let (msg, blocked) = build_status(&cfg, true, false, true, false, false);
+        let (msg, blocked) = build_status(
+            &cfg,
+            true,
+            false,
+            true,
+            false,
+            false,
+            ZoneKind::Combat,
+            "寒冰洞穴",
+            false,
+        );
         assert!(msg.contains("POE2"));
         assert!(blocked);
     }
@@ -309,10 +414,85 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.heal_enabled = true;
         cfg.mana_enabled = false;
-        let (msg, blocked) = build_status(&cfg, false, false, false, false, true);
+        let (msg, blocked) = build_status(
+            &cfg,
+            false,
+            false,
+            false,
+            false,
+            true,
+            ZoneKind::Combat,
+            "寒冰洞穴",
+            false,
+        );
         assert!(msg.contains("生命球"));
         assert!(!msg.contains("魔力球"));
         assert!(blocked);
+    }
+
+    #[test]
+    fn test_build_status_pauses_in_hideout_and_loading_screen() {
+        let mut cfg = AppConfig::default();
+        cfg.only_in_combat_zone = true;
+
+        let (msg_ho, blocked_ho) = build_status(
+            &cfg,
+            true,
+            false,
+            true,
+            false,
+            true,
+            ZoneKind::Hideout,
+            "藏身處：救贖烽塔",
+            false,
+        );
+        assert!(blocked_ho);
+        assert!(msg_ho.contains("藏身處"));
+
+        let (msg_map, blocked_map) = build_status(
+            &cfg,
+            true,
+            false,
+            true,
+            false,
+            true,
+            ZoneKind::Combat,
+            "寒冰洞穴",
+            false,
+        );
+        assert!(!blocked_map);
+        assert!(msg_map.is_empty());
+
+        // 即使關閉「僅在戰鬥地圖啟用」，讀圖載入中仍必須阻擋觸發
+        cfg.only_in_combat_zone = false;
+        let (msg_load, blocked_load) = build_status(
+            &cfg,
+            true,
+            false,
+            true,
+            false,
+            true,
+            ZoneKind::Combat,
+            "寒冰洞穴",
+            true,
+        );
+        assert!(blocked_load);
+        assert!(msg_load.contains("載入"));
+
+        // 讀圖完成且關閉「僅在戰鬥地圖啟用」時，藏身處也可正常運作（方便測試門檻）
+        let (msg_off, blocked_off) = build_status(
+            &cfg,
+            true,
+            false,
+            true,
+            false,
+            true,
+            ZoneKind::Hideout,
+            "藏身處：救贖烽塔",
+            false,
+        );
+        assert!(!blocked_off);
+        assert!(msg_off.is_empty());
     }
 
     #[test]
@@ -373,13 +553,14 @@ mod tests {
 
         let first = d.read_fill_percent(&mut cap).unwrap();
         assert!(first > 15.0 && first < 45.0);
-        assert!(orb_ready_for_trigger(true, true, &d));
+        assert!(orb_ready_for_trigger(true, true, true, &d));
+        assert!(!orb_ready_for_trigger(true, true, false, &d));
 
         // Next 3 frames are black screens and a capture error -> must NEVER fire!
         let mut invalid_fires = 0usize;
         for step in 1..=3 {
             let val = d.read_fill_percent(&mut cap);
-            if orb_ready_for_trigger(true, true, &d) {
+            if orb_ready_for_trigger(true, true, true, &d) {
                 if let Some(hp) = val {
                     if ctrl.should_fire_at(hp, step as f64) {
                         invalid_fires += 1;

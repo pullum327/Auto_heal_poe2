@@ -284,7 +284,8 @@ mod win_tray {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+        GetSystemMetrics, GetWindowLongPtrW, LoadImageW, PostMessageW, IMAGE_ICON, SM_CXSMICON,
+        SM_CYSMICON, PostQuitMessage, RegisterClassW, SetForegroundWindow,
         SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON,
         HWND_MESSAGE, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SW_SHOW,
         TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WM_CLOSE, WM_LBUTTONDBLCLK,
@@ -316,6 +317,20 @@ mod win_tray {
         dst.fill(0);
         for (i, ch) in text.encode_utf16().take(127).enumerate() {
             dst[i] = ch;
+        }
+    }
+
+    /// 優先載入 exe 內嵌的應用程式圖示（資源 ID 1，依系統列小圖示尺寸挑選最佳解析度）；
+    /// 若資源不存在（例如單元測試執行檔）則退回程式自繪的紅藍雙色球體圖示。
+    unsafe fn load_app_icon(hinstance: *mut c_void) -> HICON {
+        let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+        let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+        // MAKEINTRESOURCEW(1)
+        let icon = LoadImageW(hinstance, 1usize as *const u16, IMAGE_ICON, cx, cy, 0);
+        if icon.is_null() {
+            create_orb_icon()
+        } else {
+            icon as HICON
         }
     }
 
@@ -634,7 +649,7 @@ mod win_tray {
                 return;
             }
 
-            let icon = create_orb_icon();
+            let icon = load_app_icon(hinstance as *mut c_void);
             let mut nid: NOTIFYICONDATAW = mem::zeroed();
             nid.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = hwnd;

@@ -1,6 +1,10 @@
 # POE2 自動補血/補魔
 
 <p align="left">
+  <img src="rust/assets/icon_256.png" width="96" alt="POE2 Auto Flask 圖示" />
+</p>
+
+<p align="left">
   <img src="docs/images/hud_full.png" width="420" alt="POE2 Auto Flask 主浮層（Dark Glassmorphism HUD）" />
 </p>
 
@@ -27,6 +31,9 @@
   - **一鍵自動定位球體**＋ **POE2 視窗相對比例座標**（拖動視窗或換解析度免重校）
   - **垂直窄帶逐列色彩曲線差分偵測**（避開左上反光、外圈護盾、雕像與浮水印）
   - 支援直接拖曳進度條調整觸發門檻、獨立補血/補魔冷卻、前景視窗保護（防止 Alt+Tab 誤按）與組合熱鍵
+  - **自動讀取 POE2 `Client.txt`**：藏身處／城鎮／讀圖中自動暫停，進入戰鬥地圖才啟動（可於設定關閉）
+  - **本張圖計時／今日刷圖數**（Full HUD 與 Mini HUD 皆可顯示，可於設定開關）
+  - **0% 試喝驗證**：偵測到 0% 時先喝一次，若數值回升則持續補瓶，未回升才判定死亡／空瓶並停止按鍵，避免誤判 0% 而停喝
 - **Python 備用版**：`POE2_AutoFlask-Python-Windows.zip`（解壓執行）
 
 ## 環境需求
