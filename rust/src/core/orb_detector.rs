@@ -256,6 +256,7 @@ pub struct OrbDetector {
     window: usize,
     anomaly_count: usize,
     last_raw: Option<f64>,
+    strip_img: RgbImage,
 }
 
 impl OrbDetector {
@@ -272,6 +273,7 @@ impl OrbDetector {
             window: 5,
             anomaly_count: 0,
             last_raw: None,
+            strip_img: RgbImage::default(),
         }
     }
 
@@ -320,18 +322,26 @@ impl OrbDetector {
         let rect = self.rect?;
         // 僅擷取乾淨垂直窄帶，大幅降低每幀 BitBlt 像素量
         let (strip_rect, local_cols) = strip_grab_rect(rect, self.orb_type);
-        let img = match capture.grab_rect(strip_rect[0], strip_rect[1], strip_rect[2], strip_rect[3]) {
-            Ok(img) if img.width > 0 && img.height > 0 => img,
-            _ => {
-                self.anomaly_count += 1;
-                return self.smoothed();
-            }
-        };
+        if capture
+            .grab_rect_into(
+                strip_rect[0],
+                strip_rect[1],
+                strip_rect[2],
+                strip_rect[3],
+                &mut self.strip_img,
+            )
+            .is_err()
+            || self.strip_img.width == 0
+            || self.strip_img.height == 0
+        {
+            self.anomaly_count += 1;
+            return self.smoothed();
+        }
 
-        let raw = self.compute_fill_from_strip(&img, rect[2], local_cols);
+        let raw = self.compute_fill_from_strip(&self.strip_img, rect[2], local_cols);
         self.last_raw = Some(raw);
 
-        if Self::is_frame_anomaly(&img, raw) {
+        if Self::is_frame_anomaly(&self.strip_img, raw) {
             self.anomaly_count += 1;
             return self.smoothed();
         }
@@ -599,6 +609,7 @@ impl OrbDetector {
 
         // 逐通道計算空間標準差（避免對交錯 RGB 位元組算 std 導致純色非灰畫面被誤判成有紋理）
         let (mut sum_r, mut sum_g, mut sum_b, mut sum_luma) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut sumsq_r, mut sumsq_g, mut sumsq_b) = (0.0f64, 0.0f64, 0.0f64);
         for chunk in img.data.chunks_exact(3) {
             let r = chunk[0] as f64;
             let g = chunk[1] as f64;
@@ -606,26 +617,19 @@ impl OrbDetector {
             sum_r += r;
             sum_g += g;
             sum_b += b;
+            sumsq_r += r * r;
+            sumsq_g += g * g;
+            sumsq_b += b * b;
             sum_luma += 0.299 * r + 0.587 * g + 0.114 * b;
         }
         let mean_r = sum_r / px_count;
         let mean_g = sum_g / px_count;
         let mean_b = sum_b / px_count;
         let mean_luma = sum_luma / px_count;
-
-        let (mut var_r, mut var_g, mut var_b) = (0.0f64, 0.0f64, 0.0f64);
-        for chunk in img.data.chunks_exact(3) {
-            let dr = chunk[0] as f64 - mean_r;
-            let dg = chunk[1] as f64 - mean_g;
-            let db = chunk[2] as f64 - mean_b;
-            var_r += dr * dr;
-            var_g += dg * dg;
-            var_b += db * db;
-        }
-        let max_spatial_std = (var_r / px_count)
-            .sqrt()
-            .max((var_g / px_count).sqrt())
-            .max((var_b / px_count).sqrt());
+        let var_r = (sumsq_r / px_count - mean_r * mean_r).max(0.0);
+        let var_g = (sumsq_g / px_count - mean_g * mean_g).max(0.0);
+        let var_b = (sumsq_b / px_count - mean_b * mean_b).max(0.0);
+        let max_spatial_std = var_r.sqrt().max(var_g.sqrt()).max(var_b.sqrt());
 
         // 純黑畫面或完全無空間變化的純色遮擋畫面一律判為異常
         if mean_luma < 5.0 && max_spatial_std < 3.0 {

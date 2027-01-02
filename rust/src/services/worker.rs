@@ -99,6 +99,21 @@ pub fn build_status(
     (parts.join(" · "), blocked)
 }
 
+fn status_needs_repaint(prev: &WorkerStatus, next: &WorkerStatus) -> bool {
+    prev.hp != next.hp
+        || prev.mp != next.mp
+        || prev.blocked != next.blocked
+        || prev.game_active != next.game_active
+        || prev.message != next.message
+        || prev.zone_kind != next.zone_kind
+        || prev.zone_name != next.zone_name
+        || prev.is_loading != next.is_loading
+        || prev.current_map_elapsed_secs != next.current_map_elapsed_secs
+        || prev.today_map_count != next.today_map_count
+        || prev.last_heal_fire != next.last_heal_fire
+        || prev.last_mana_fire != next.last_mana_fire
+}
+
 fn orb_ready_for_trigger(
     master_enabled: bool,
     orb_enabled: bool,
@@ -165,6 +180,7 @@ impl PotionWorker {
             let mut cached_cfg = AppConfig::default();
             let mut last_heal_fire: Option<Instant> = None;
             let mut last_mana_fire: Option<Instant> = None;
+            let mut last_published = WorkerStatus::default();
 
             while !stop_clone.load(Ordering::Relaxed) {
                 let loop_start = Instant::now();
@@ -202,7 +218,7 @@ impl PotionWorker {
                 };
 
                 // 增量輪詢 POE2 Client.txt 取得目前區域、讀圖狀態與刷圖統計
-                let zone_state = zone_watcher.poll(&cached_cfg.client_log_path).clone();
+                let zone_state = zone_watcher.poll(&cached_cfg.client_log_path);
                 let zone_kind = zone_state.kind;
                 let zone_name = zone_state.friendly_name();
                 let is_loading = zone_state.is_loading;
@@ -320,10 +336,14 @@ impl PotionWorker {
                     }
                 };
 
+                let should_repaint = status_needs_repaint(&last_published, &new_status);
                 if let Ok(mut st) = status_clone.lock() {
-                    *st = new_status;
+                    *st = new_status.clone();
                 }
-                (repaint_cb)();
+                last_published = new_status;
+                if should_repaint {
+                    (repaint_cb)();
+                }
 
                 let interval = Duration::from_millis(cached_cfg.poll_interval_ms.clamp(30, 500));
                 let elapsed = loop_start.elapsed();

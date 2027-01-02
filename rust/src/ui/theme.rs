@@ -567,6 +567,134 @@ pub fn header_vector_button(ui: &mut Ui, kind: HeaderIconKind, tooltip: &str) ->
     clicked
 }
 
+/// Mini HUD 用的精簡向量圖示按鈕（複製／已複製），風格對齊標題列圖示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiniIconKind {
+    Copy,
+    Copied,
+    ChevronDown,
+    ChevronUp,
+}
+
+pub fn mini_vector_icon_button(ui: &mut Ui, kind: MiniIconKind, tooltip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter();
+    let bg = if hovered {
+        css_rgba(255, 255, 255, 30)
+    } else {
+        css_rgba(255, 255, 255, 16)
+    };
+    painter.rect_filled(rect, CornerRadius::same(6), bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, BORDER_CARD),
+        StrokeKind::Inside,
+    );
+
+    let fg = if hovered { TEXT_PRIMARY } else { TEXT_SECONDARY };
+    let c = rect.center();
+    match kind {
+        MiniIconKind::Copy => {
+            let stroke = Stroke::new(1.25_f32, fg);
+            let back = Rect::from_min_size(Pos2::new(c.x - 2.4, c.y - 5.0), Vec2::new(7.0, 8.2));
+            let front = Rect::from_min_size(Pos2::new(c.x - 4.6, c.y - 3.0), Vec2::new(7.0, 8.2));
+            painter.rect_stroke(back, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            painter.rect_filled(front, CornerRadius::same(1), css_rgba(16, 18, 24, 230));
+            painter.rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Inside);
+        }
+        MiniIconKind::Copied => {
+            let stroke = Stroke::new(1.5_f32, STATUS_ACTIVE);
+            painter.line_segment(
+                [Pos2::new(c.x - 3.6, c.y + 0.2), Pos2::new(c.x - 1.0, c.y + 2.8)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - 1.0, c.y + 2.8), Pos2::new(c.x + 4.0, c.y - 2.8)],
+                stroke,
+            );
+        }
+        MiniIconKind::ChevronDown => {
+            let stroke = Stroke::new(1.4_f32, fg);
+            painter.line_segment(
+                [Pos2::new(c.x - 3.4, c.y - 1.4), Pos2::new(c.x, c.y + 2.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x + 3.4, c.y - 1.4)],
+                stroke,
+            );
+        }
+        MiniIconKind::ChevronUp => {
+            let stroke = Stroke::new(1.4_f32, fg);
+            painter.line_segment(
+                [Pos2::new(c.x - 3.4, c.y + 1.4), Pos2::new(c.x, c.y - 2.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - 2.0), Pos2::new(c.x + 3.4, c.y + 1.4)],
+                stroke,
+            );
+        }
+    }
+
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let clicked = resp.clicked();
+    resp.on_hover_text(tooltip);
+    clicked
+}
+
+/// Mini HUD 清單晶片：最短標籤，選中時以藍底標示。
+pub fn mini_picker_chip(ui: &mut Ui, label: &str, selected: bool, tooltip: &str) -> bool {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(10.5),
+        if selected { Color32::WHITE } else { TEXT_PRIMARY },
+    );
+    let width = (galley.size().x + 12.0).max(28.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter();
+    let bg = if selected {
+        Color32::from_rgb(37, 99, 235)
+    } else if hovered {
+        css_rgba(255, 255, 255, 30)
+    } else {
+        css_rgba(255, 255, 255, 16)
+    };
+    painter.rect_filled(rect, CornerRadius::same(5), bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(
+            1.0_f32,
+            if selected {
+                Color32::from_rgb(59, 130, 246)
+            } else {
+                BORDER_CARD
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        if selected { Color32::WHITE } else { TEXT_PRIMARY },
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let clicked = resp.clicked();
+    resp.on_hover_text(tooltip);
+    clicked
+}
+
 /// 精簡毛玻璃 2.0 主要按鈕（Blue 600 #2563EB）。
 pub fn dark_primary_button(ui: &mut Ui, label: &str, width: f32) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());

@@ -18,6 +18,10 @@ use crate::config::{default_config_path, load_config, save_config, AppConfig};
 use crate::core::orb_detector::OrbType;
 use crate::core::orb_locator::auto_locate_game_orbs;
 use crate::core::screen_coords::clamp_overlay_pos;
+use crate::services::autostart::{
+    acquire_single_instance, activate_existing_instance, is_poe2_running, sync_windows_autostart,
+    watch_mode_requested, watch_overlay_action, WatchOverlayAction,
+};
 use crate::services::hotkey_service::{HotkeyAction, HotkeyBindings, HotkeyService};
 use crate::services::tray_service::{
     find_own_window_hwnd, set_native_window_visible, TrayAction, TrayService, TrayState,
@@ -43,10 +47,19 @@ struct AutoFlaskApp {
     last_overlay_size: Vec2,
     last_saved_pos: (i32, i32),
     toast: Option<(String, Instant)>,
+    watch_mode: bool,
+    game_was_running: bool,
+    watch_user_hold: bool,
 }
 
 impl AutoFlaskApp {
-    fn new(cc: &eframe::CreationContext<'_>, config_path: PathBuf, config: AppConfig) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        config_path: PathBuf,
+        config: AppConfig,
+        watch_mode: bool,
+        overlay_visible: bool,
+    ) -> Self {
         configure_fonts(&cc.egui_ctx);
         apply_dark_glass_theme(&cc.egui_ctx);
 
@@ -75,7 +88,7 @@ impl AutoFlaskApp {
             repaint_hotkeys,
         );
 
-        let initial_tray = Self::make_tray_state(&config, true, &WorkerStatus::default());
+        let initial_tray = Self::make_tray_state(&config, overlay_visible, &WorkerStatus::default());
         let tray = TrayService::start(initial_tray, repaint_tray);
 
         let initial_size = target_hud_size(&config);
@@ -87,12 +100,15 @@ impl AutoFlaskApp {
             worker,
             hotkeys,
             tray,
-            overlay_visible: true,
+            overlay_visible,
             settings_draft: None,
             calibration: None,
             last_overlay_size: initial_size,
             last_saved_pos,
             toast: None,
+            watch_mode,
+            game_was_running: overlay_visible && watch_mode,
+            watch_user_hold: false,
         }
     }
 
@@ -127,6 +143,9 @@ impl AutoFlaskApp {
             mana: self.config.hotkey_mana_toggle.clone(),
             master: self.config.hotkey_master_toggle.clone(),
         });
+        if let Err(err) = sync_windows_autostart(self.config.auto_launch_with_poe2) {
+            log::error!("同步 POE2 自動啟動失敗: {err}");
+        }
         let st = self.worker.latest_status();
         self.sync_tray(&st);
     }
@@ -205,6 +224,9 @@ impl eframe::App for AutoFlaskApp {
             let hwnd = find_own_window_hwnd("POE2 Auto Flask");
             if hwnd != 0 {
                 self.tray.set_main_hwnd(hwnd);
+                if !self.overlay_visible {
+                    set_native_window_visible(hwnd, false);
+                }
             }
         }
 
@@ -235,14 +257,17 @@ impl eframe::App for AutoFlaskApp {
             match action {
                 TrayAction::ToggleVisibility => {
                     let next = !self.overlay_visible;
+                    self.watch_user_hold = next && !self.game_was_running;
                     self.set_overlay_visible(ctx, next);
                 }
                 TrayAction::ShowOverlay => {
+                    self.watch_user_hold = !self.game_was_running;
                     self.set_overlay_visible(ctx, true);
                 }
                 TrayAction::ToggleMiniHud => {
                     self.config.mini_hud = !self.config.mini_hud;
-                    self.overlay_visible = true;
+                    self.watch_user_hold = !self.game_was_running;
+                    self.set_overlay_visible(ctx, true);
                     self.persist_and_sync();
                 }
                 TrayAction::ToggleHeal => {
@@ -261,7 +286,8 @@ impl eframe::App for AutoFlaskApp {
                     self.run_auto_locate();
                 }
                 TrayAction::OpenSettings => {
-                    self.overlay_visible = true;
+                    self.watch_user_hold = !self.game_was_running;
+                    self.set_overlay_visible(ctx, true);
                     if self.settings_draft.is_none() {
                         self.settings_draft = Some(SettingsDraft::from_config(&self.config));
                     }
@@ -285,6 +311,35 @@ impl eframe::App for AutoFlaskApp {
                     let _ = save_config(&self.config, &self.config_path);
                 }
             }
+        }
+
+        // 3.5 背景待命：偵測到 POE2 再開浮層，遊戲結束後收回系統列
+        if self.watch_mode && self.config.auto_launch_with_poe2 {
+            let game_running = is_poe2_running();
+            if game_running {
+                self.watch_user_hold = false;
+            }
+            match watch_overlay_action(
+                game_running,
+                self.game_was_running,
+                self.overlay_visible,
+                self.watch_user_hold,
+            ) {
+                WatchOverlayAction::Show => self.set_overlay_visible(ctx, true),
+                WatchOverlayAction::Hide => self.set_overlay_visible(ctx, false),
+                WatchOverlayAction::None => {
+                    if !self.overlay_visible {
+                        let hwnd = self.tray.main_hwnd();
+                        if hwnd != 0 {
+                            set_native_window_visible(hwnd, false);
+                        } else {
+                            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                        }
+                    }
+                }
+            }
+            self.game_was_running = game_running;
+            ctx.request_repaint_after(Duration::from_millis(800));
         }
 
         // 4. 取得最新狀態並同步系統列 Tooltip
@@ -332,6 +387,25 @@ impl eframe::App for AutoFlaskApp {
             self.config.mini_hud = !self.config.mini_hud;
             cfg_dirty = true;
         }
+        if let Some(tab) = events.set_overlay_tab {
+            if self.config.overlay_tab != tab {
+                self.config.overlay_tab = tab;
+                cfg_dirty = true;
+            }
+        }
+        if let Some(preset) = events.set_tablet_regex_preset {
+            if self.config.tablet_regex_preset != preset {
+                self.config.tablet_regex_preset = preset;
+                if let Some(d) = self.settings_draft.as_mut() {
+                    d.tablet_regex_preset = self.config.tablet_regex_preset.clone();
+                }
+                cfg_dirty = true;
+            }
+        }
+        if let Some(regex) = events.copy_tablet_regex {
+            ctx.copy_text(regex);
+            self.show_toast("已複製正則");
+        }
         if let Some(t) = events.new_heal_threshold {
             self.config.heal_threshold = t.clamp(10, 90);
             if let Some(d) = self.settings_draft.as_mut() {
@@ -375,6 +449,9 @@ impl eframe::App for AutoFlaskApp {
                 let outcome = show_settings_viewport(ctx, &self.config, &status, &mut draft);
                 if outcome.save {
                     draft.apply_to(&mut self.config);
+                    if !self.config.enable_tablet_regex {
+                        self.config.overlay_tab = crate::config::OverlayTab::Flask;
+                    }
                     self.persist_and_sync();
                 }
                 if !outcome.close {
@@ -450,8 +527,22 @@ fn app_icon_data() -> egui::IconData {
 fn main() -> eframe::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
+    let watch_mode = watch_mode_requested();
+    if !acquire_single_instance() {
+        if !watch_mode {
+            activate_existing_instance();
+        }
+        return Ok(());
+    }
+
     let config_path = default_config_path();
     let config = load_config(&config_path);
+    if let Err(err) = sync_windows_autostart(config.auto_launch_with_poe2) {
+        log::error!("同步 POE2 自動啟動失敗: {err}");
+    }
+
+    let watch_mode = watch_mode && config.auto_launch_with_poe2;
+    let overlay_visible = !watch_mode || is_poe2_running();
     let init_size = target_hud_size(&config);
     let (init_w, init_h) = (init_size.x, init_size.y);
     let (ox, oy) = clamp_overlay_pos(
@@ -470,6 +561,7 @@ fn main() -> eframe::Result<()> {
         .with_always_on_top()
         .with_taskbar(false)
         .with_resizable(false)
+        .with_visible(overlay_visible)
         .with_icon(Arc::new(app_icon_data()));
 
     let options = eframe::NativeOptions {
@@ -480,6 +572,14 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "POE2 Auto Flask",
         options,
-        Box::new(move |cc| Ok(Box::new(AutoFlaskApp::new(cc, config_path, config)))),
+        Box::new(move |cc| {
+            Ok(Box::new(AutoFlaskApp::new(
+                cc,
+                config_path,
+                config,
+                watch_mode,
+                overlay_visible,
+            )))
+        }),
     )
 }

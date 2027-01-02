@@ -382,6 +382,7 @@ pub struct ZoneWatcher {
     active_map_segment_start: Option<Instant>,
     replay_segment_start_ts: Option<(LocalDate, u32)>,
     last_map_elapsed_secs: Option<u64>,
+    read_buf: Vec<u8>,
 }
 
 impl ZoneWatcher {
@@ -402,6 +403,7 @@ impl ZoneWatcher {
             active_map_segment_start: None,
             replay_segment_start_ts: None,
             last_map_elapsed_secs: None,
+            read_buf: Vec::new(),
         }
     }
 
@@ -674,15 +676,16 @@ impl ZoneWatcher {
             return;
         }
         let to_read = (len - self.offset).min(INITIAL_TAIL_BYTES) as usize;
-        let mut buf = vec![0u8; to_read];
-        let Ok(n) = file.read(&mut buf) else {
+        self.read_buf.resize(to_read, 0);
+        let Ok(n) = file.read(&mut self.read_buf) else {
             return;
         };
-        buf.truncate(n);
+        self.read_buf.truncate(n);
 
-        if let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') {
-            let text = String::from_utf8_lossy(&buf[..=last_nl]);
-            for line in text.lines() {
+        if let Some(last_nl) = self.read_buf.iter().rposition(|&b| b == b'\n') {
+            let text = String::from_utf8_lossy(&self.read_buf[..=last_nl]);
+            let owned = text.into_owned();
+            for line in owned.lines() {
                 self.apply_line(line, false);
             }
             self.offset += (last_nl + 1) as u64;

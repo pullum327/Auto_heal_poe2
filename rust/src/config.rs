@@ -5,6 +5,17 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::core::tablet_regex::{sanitize_tablet_regex_preset, DEFAULT_TABLET_REGEX_PRESET};
+
+/// 主浮層分頁：藥水監控／碑牌正則。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayTab {
+    #[default]
+    Flask,
+    TabletRegex,
+}
+
 /// 螢幕實體像素矩形 (x, y, width, height)。
 pub type ScreenRect = [i32; 4];
 
@@ -51,6 +62,10 @@ pub struct AppConfig {
     pub overlay_y: i32,
     pub mini_hud: bool,
     pub orb_radius_percent: f64,
+    pub enable_tablet_regex: bool,
+    pub tablet_regex_preset: String,
+    pub overlay_tab: OverlayTab,
+    pub auto_launch_with_poe2: bool,
 }
 
 impl Default for AppConfig {
@@ -87,6 +102,10 @@ impl Default for AppConfig {
             overlay_y: 100,
             mini_hud: false,
             orb_radius_percent: 7.5,
+            enable_tablet_regex: true,
+            tablet_regex_preset: DEFAULT_TABLET_REGEX_PRESET.to_string(),
+            overlay_tab: OverlayTab::Flask,
+            auto_launch_with_poe2: false,
         }
     }
 }
@@ -141,6 +160,10 @@ impl AppConfig {
         }
         if self.hotkey_master_toggle.trim().is_empty() {
             self.hotkey_master_toggle = "f8".to_string();
+        }
+        self.tablet_regex_preset = sanitize_tablet_regex_preset(&self.tablet_regex_preset);
+        if !self.enable_tablet_regex {
+            self.overlay_tab = OverlayTab::Flask;
         }
     }
 }
@@ -250,6 +273,10 @@ fn parse_config_tolerant(raw_value: &serde_json::Value) -> AppConfig {
     if let Some(v) = de(obj, "overlay_y") { cfg.overlay_y = v; }
     if let Some(v) = de(obj, "mini_hud") { cfg.mini_hud = v; }
     if let Some(v) = de(obj, "orb_radius_percent") { cfg.orb_radius_percent = v; }
+    if let Some(v) = de(obj, "enable_tablet_regex") { cfg.enable_tablet_regex = v; }
+    if let Some(v) = de(obj, "tablet_regex_preset") { cfg.tablet_regex_preset = v; }
+    if let Some(v) = de(obj, "overlay_tab") { cfg.overlay_tab = v; }
+    if let Some(v) = de(obj, "auto_launch_with_poe2") { cfg.auto_launch_with_poe2 = v; }
 
     cfg
 }
@@ -418,5 +445,29 @@ mod tests {
         cfg.sanitize();
         assert_eq!(cfg.heal_key, "space");
         assert_eq!(cfg.mana_key, "space");
+    }
+
+    #[test]
+    fn test_sanitize_unknown_tablet_regex_preset_and_disabled_tab() {
+        let mut cfg = AppConfig::default();
+        cfg.tablet_regex_preset = "missing".to_string();
+        cfg.enable_tablet_regex = false;
+        cfg.overlay_tab = OverlayTab::TabletRegex;
+        cfg.sanitize();
+        assert_eq!(cfg.tablet_regex_preset, DEFAULT_TABLET_REGEX_PRESET);
+        assert_eq!(cfg.overlay_tab, OverlayTab::Flask);
+    }
+
+    #[test]
+    fn test_legacy_config_enables_tablet_regex_defaults() {
+        let path = temp_path("legacy_regex");
+        let _ = fs::remove_file(&path);
+        fs::write(&path, r#"{"heal_key":"1"}"#).unwrap();
+        let cfg = load_config(&path);
+        let _ = fs::remove_file(&path);
+        assert!(cfg.enable_tablet_regex);
+        assert_eq!(cfg.tablet_regex_preset, DEFAULT_TABLET_REGEX_PRESET);
+        assert_eq!(cfg.overlay_tab, OverlayTab::Flask);
+        assert!(!cfg.auto_launch_with_poe2);
     }
 }

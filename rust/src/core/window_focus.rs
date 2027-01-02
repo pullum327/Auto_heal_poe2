@@ -38,17 +38,27 @@ const KNOWN_NON_GAME_PROCESSES: &[&str] = &[
 
 /// 純函式比對視窗標題與行程名稱，方便單元測試。
 pub fn matches_game_window(title: &str, process_name: &str) -> bool {
-    let proc_lower = process_name.trim().to_ascii_lowercase();
-    if !proc_lower.is_empty() {
-        if DEFAULT_GAME_PROCESSES.iter().any(|&p| p == proc_lower) {
+    let proc = process_name.trim();
+    if !proc.is_empty() {
+        if DEFAULT_GAME_PROCESSES
+            .iter()
+            .any(|&p| proc.eq_ignore_ascii_case(p))
+        {
             return true;
         }
-        if KNOWN_NON_GAME_PROCESSES.iter().any(|&p| p == proc_lower) {
+        if KNOWN_NON_GAME_PROCESSES
+            .iter()
+            .any(|&p| proc.eq_ignore_ascii_case(p))
+        {
             return false;
         }
     }
-    let title_lower = title.trim().to_ascii_lowercase();
-    if !title_lower.is_empty() && EXACT_GAME_TITLES.iter().any(|&t| t == title_lower) {
+    let title = title.trim();
+    if !title.is_empty()
+        && EXACT_GAME_TITLES
+            .iter()
+            .any(|&t| title.eq_ignore_ascii_case(t))
+    {
         return true;
     }
     false
@@ -58,6 +68,7 @@ pub fn matches_game_window(title: &str, process_name: &str) -> bool {
 mod win_focus {
     use super::*;
     use std::mem;
+    use std::sync::Mutex;
     use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::System::Threading::{
@@ -65,50 +76,144 @@ mod win_focus {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClientRect, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
     };
+
+    struct CachedGameWindow {
+        hwnd: isize,
+        pid: u32,
+        exe_path: PathBuf,
+    }
+
+    static GAME_WINDOW_CACHE: Mutex<Option<CachedGameWindow>> = Mutex::new(None);
+    static PROC_NAME_CACHE: Mutex<(u32, String)> = Mutex::new((0, String::new()));
+
+    fn utf16_to_string(buf: &[u16], len: usize) -> String {
+        String::from_utf16_lossy(&buf[..len.min(buf.len())])
+    }
+
+    unsafe fn hwnd_pid(hwnd: HWND) -> u32 {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        pid
+    }
 
     unsafe fn hwnd_process_exe_path(hwnd: HWND) -> Option<PathBuf> {
         if hwnd.is_null() {
             return None;
         }
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
+        let pid = hwnd_pid(hwnd);
         if pid == 0 {
             return None;
         }
+        if let Ok(cache) = GAME_WINDOW_CACHE.lock() {
+            if let Some(cached) = cache.as_ref() {
+                if cached.pid == pid && cached.hwnd == hwnd as isize {
+                    return Some(cached.exe_path.clone());
+                }
+            }
+        }
+        query_process_exe_path(pid)
+    }
+
+    unsafe fn query_process_exe_path(pid: u32) -> Option<PathBuf> {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
             return None;
         }
-        let mut exe_buf = vec![0u16; 1024];
+        let mut exe_buf = [0u16; 512];
         let mut size = exe_buf.len() as u32;
         let ok = QueryFullProcessImageNameW(handle, 0, exe_buf.as_mut_ptr(), &mut size) != 0;
         CloseHandle(handle);
         if !ok || size == 0 {
             return None;
         }
-        let full = String::from_utf16_lossy(&exe_buf[..size as usize]);
-        Some(PathBuf::from(full))
+        Some(PathBuf::from(utf16_to_string(&exe_buf, size as usize)))
+    }
+
+    unsafe fn process_file_name(pid: u32) -> String {
+        if let Ok(cache) = PROC_NAME_CACHE.lock() {
+            if cache.0 == pid && !cache.1.is_empty() {
+                return cache.1.clone();
+            }
+        }
+        let name = query_process_exe_path(pid)
+            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+            .unwrap_or_default();
+        if let Ok(mut cache) = PROC_NAME_CACHE.lock() {
+            *cache = (pid, name.clone());
+        }
+        name
+    }
+
+    fn remember_game_window(hwnd: HWND, pid: u32, exe_path: PathBuf) {
+        if let Some(name) = exe_path.file_name().and_then(|n| n.to_str()) {
+            if let Ok(mut cache) = PROC_NAME_CACHE.lock() {
+                *cache = (pid, name.to_string());
+            }
+        }
+        if let Ok(mut cache) = GAME_WINDOW_CACHE.lock() {
+            *cache = Some(CachedGameWindow {
+                hwnd: hwnd as isize,
+                pid,
+                exe_path,
+            });
+        }
+    }
+
+    unsafe fn cached_game_hwnd() -> Option<HWND> {
+        let cache = GAME_WINDOW_CACHE.lock().ok()?;
+        let cached = cache.as_ref()?;
+        let hwnd = cached.hwnd as HWND;
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            return None;
+        }
+        if hwnd_pid(hwnd) != cached.pid {
+            return None;
+        }
+        Some(hwnd)
+    }
+
+    unsafe fn hwnd_title(hwnd: HWND) -> String {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        if len < 256 {
+            let mut buf = [0u16; 256];
+            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            utf16_to_string(&buf, copied.max(0) as usize)
+        } else {
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            utf16_to_string(&buf, copied.max(0) as usize)
+        }
     }
 
     unsafe fn hwnd_matches_game(hwnd: HWND) -> bool {
         if hwnd.is_null() {
             return false;
         }
-        let len = GetWindowTextLengthW(hwnd);
-        let title = if len > 0 {
-            let mut buf = vec![0u16; (len + 1) as usize];
-            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-            String::from_utf16_lossy(&buf[..copied.max(0) as usize])
-        } else {
+        if let Some(cached) = cached_game_hwnd() {
+            if cached == hwnd {
+                return true;
+            }
+        }
+        let pid = hwnd_pid(hwnd);
+        let proc_name = if pid == 0 {
             String::new()
+        } else {
+            process_file_name(pid)
         };
-
-        let proc_name = hwnd_process_exe_path(hwnd)
-            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
-            .unwrap_or_default();
-        matches_game_window(&title, &proc_name)
+        let title = hwnd_title(hwnd);
+        if matches_game_window(&title, &proc_name) {
+            if let Some(path) = query_process_exe_path(pid) {
+                remember_game_window(hwnd, pid, path);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     unsafe fn hwnd_client_rect(hwnd: HWND) -> Option<ScreenRect> {
@@ -152,6 +257,16 @@ mod win_focus {
             return Some(rc);
         }
 
+        unsafe {
+            if let Some(hwnd) = cached_game_hwnd() {
+                if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                    if let Some(rc) = hwnd_client_rect(hwnd) {
+                        return Some(rc);
+                    }
+                }
+            }
+        }
+
         unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
             if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
                 return 1;
@@ -180,6 +295,12 @@ mod win_focus {
     /// 取得執行中 POE2 主程式的完整路徑（用於自動定位同目錄下的 `logs\Client.txt`）。
     pub fn find_game_exe_path() -> Option<PathBuf> {
         unsafe {
+            if let Some(hwnd) = cached_game_hwnd() {
+                if let Some(p) = hwnd_process_exe_path(hwnd) {
+                    return Some(p);
+                }
+            }
+
             let fg = GetForegroundWindow();
             if hwnd_matches_game(fg) {
                 if let Some(p) = hwnd_process_exe_path(fg) {

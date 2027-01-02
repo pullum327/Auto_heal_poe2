@@ -2,7 +2,7 @@
 
 use std::ptr;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RgbImage {
     pub width: u32,
     pub height: u32,
@@ -48,6 +48,30 @@ impl RgbImage {
 
 pub trait ScreenCapture {
     fn grab_rect(&mut self, x: i32, y: i32, w: i32, h: i32) -> Result<RgbImage, String>;
+
+    /// 把擷取結果寫進既有緩衝，避免每幀重新配置。預設實作仍走 `grab_rect`。
+    fn grab_rect_into(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        out: &mut RgbImage,
+    ) -> Result<(), String> {
+        *out = self.grab_rect(x, y, w, h)?;
+        Ok(())
+    }
+}
+
+#[inline]
+fn bgra_to_rgb(bgra: &[u8], rgb: &mut Vec<u8>) {
+    let pixel_count = bgra.len() / 4;
+    rgb.resize(pixel_count * 3, 0);
+    for (src, dst) in bgra.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+    }
 }
 
 #[cfg(windows)]
@@ -67,23 +91,49 @@ mod win_impl {
 
     /// 執行緒獨佔的 Win32 擷取器（複用 CompatibleDC 與 DIB Section，零跨執行緒 GDI 共用）。
     pub struct WinScreenCapture {
+        screen_dc: HDC,
         mem_dc: HDC,
         dib: HBITMAP,
         old_obj: HGDIOBJ,
         bits: *const u8,
         cached_w: i32,
         cached_h: i32,
+        rgb_buf: Vec<u8>,
     }
 
     impl WinScreenCapture {
         pub fn new() -> Self {
             Self {
+                screen_dc: ptr::null_mut(),
                 mem_dc: ptr::null_mut(),
                 dib: ptr::null_mut(),
                 old_obj: ptr::null_mut(),
                 bits: ptr::null(),
                 cached_w: 0,
                 cached_h: 0,
+                rgb_buf: Vec::new(),
+            }
+        }
+
+        fn ensure_screen_dc(&mut self) -> Result<HDC, String> {
+            if self.screen_dc.is_null() {
+                unsafe {
+                    self.screen_dc = GetDC(ptr::null_mut());
+                }
+            }
+            if self.screen_dc.is_null() {
+                Err("GetDC(NULL) 失敗".to_string())
+            } else {
+                Ok(self.screen_dc)
+            }
+        }
+
+        fn release_screen_dc(&mut self) {
+            if !self.screen_dc.is_null() {
+                unsafe {
+                    ReleaseDC(ptr::null_mut(), self.screen_dc);
+                }
+                self.screen_dc = ptr::null_mut();
             }
         }
 
@@ -172,46 +222,52 @@ mod win_impl {
 
     impl ScreenCapture for WinScreenCapture {
         fn grab_rect(&mut self, x: i32, y: i32, w: i32, h: i32) -> Result<RgbImage, String> {
+            let mut img = RgbImage::default();
+            self.grab_rect_into(x, y, w, h, &mut img)?;
+            Ok(img)
+        }
+
+        fn grab_rect_into(
+            &mut self,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            out: &mut RgbImage,
+        ) -> Result<(), String> {
             if w <= 0 || h <= 0 {
                 return Err("擷取區域寬高無效".to_string());
             }
-            unsafe {
-                let screen_dc = GetDC(ptr::null_mut());
-                if screen_dc.is_null() {
-                    return Err("GetDC(NULL) 失敗".to_string());
-                }
-
-                let res = (|| {
+            let screen_dc = self.ensure_screen_dc()?;
+            let blit_ok = unsafe {
+                self.ensure_dib(screen_dc, w, h)?;
+                BitBlt(self.mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY) != 0
+            };
+            if !blit_ok {
+                self.release_screen_dc();
+                let screen_dc = self.ensure_screen_dc()?;
+                unsafe {
                     self.ensure_dib(screen_dc, w, h)?;
-                    let ok = BitBlt(self.mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY);
-                    if ok == 0 {
+                    if BitBlt(self.mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY) == 0 {
                         return Err("BitBlt 失敗".to_string());
                     }
-
-                    let pixel_count = (w as usize) * (h as usize);
-                    let bgra = std::slice::from_raw_parts(self.bits, pixel_count * 4);
-                    let mut rgb = Vec::with_capacity(pixel_count * 3);
-                    for chunk in bgra.chunks_exact(4) {
-                        rgb.push(chunk[2]); // R
-                        rgb.push(chunk[1]); // G
-                        rgb.push(chunk[0]); // B
-                    }
-                    Ok(RgbImage {
-                        width: w as u32,
-                        height: h as u32,
-                        data: rgb,
-                    })
-                })();
-
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                res
+                }
             }
+
+            let pixel_count = (w as usize) * (h as usize);
+            let bgra = unsafe { std::slice::from_raw_parts(self.bits, pixel_count * 4) };
+            bgra_to_rgb(bgra, &mut self.rgb_buf);
+            out.width = w as u32;
+            out.height = h as u32;
+            std::mem::swap(&mut out.data, &mut self.rgb_buf);
+            Ok(())
         }
     }
 
     impl Drop for WinScreenCapture {
         fn drop(&mut self) {
             self.release_dib();
+            self.release_screen_dc();
         }
     }
 }

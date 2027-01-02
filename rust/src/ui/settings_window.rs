@@ -10,7 +10,9 @@ use egui::{
 };
 
 use crate::config::AppConfig;
+use crate::core::tablet_regex::resolve_tablet_regex_preset;
 use crate::services::worker::WorkerStatus;
+use crate::ui::tablet_regex_panel::preset_combo;
 use crate::ui::theme::{
     dark_outline_button, dark_primary_button, header_vector_button, paint_dark_glass_window,
     paint_dark_glow_slider, paint_glow_switch, HeaderIconKind, ACCENT_HP, ACCENT_MP, BG_CARD_BASE,
@@ -45,6 +47,9 @@ pub struct SettingsDraft {
     pub hotkey_mana_toggle: String,
     pub hotkey_master_toggle: String,
     pub orb_radius_percent: f64,
+    pub enable_tablet_regex: bool,
+    pub tablet_regex_preset: String,
+    pub auto_launch_with_poe2: bool,
     pub capturing: Option<CaptureField>,
     pub locate_feedback: String,
     pub log_action_feedback: String,
@@ -69,6 +74,9 @@ impl SettingsDraft {
             hotkey_mana_toggle: cfg.hotkey_mana_toggle.clone(),
             hotkey_master_toggle: cfg.hotkey_master_toggle.clone(),
             orb_radius_percent: cfg.orb_radius_percent,
+            enable_tablet_regex: cfg.enable_tablet_regex,
+            tablet_regex_preset: cfg.tablet_regex_preset.clone(),
+            auto_launch_with_poe2: cfg.auto_launch_with_poe2,
             capturing: None,
             locate_feedback: String::new(),
             log_action_feedback: String::new(),
@@ -93,6 +101,9 @@ impl SettingsDraft {
         cfg.hotkey_mana_toggle = self.hotkey_mana_toggle.clone();
         cfg.hotkey_master_toggle = self.hotkey_master_toggle.clone();
         cfg.orb_radius_percent = self.orb_radius_percent;
+        cfg.enable_tablet_regex = self.enable_tablet_regex;
+        cfg.tablet_regex_preset = self.tablet_regex_preset.clone();
+        cfg.auto_launch_with_poe2 = self.auto_launch_with_poe2;
         cfg.sanitize();
     }
 }
@@ -202,7 +213,7 @@ pub fn show_settings_viewport(
 
     let builder = ViewportBuilder::default()
         .with_title("POE2 Auto Flask — 偏好設定")
-        .with_inner_size([520.0, 690.0])
+        .with_inner_size([520.0, 760.0])
         .with_min_inner_size([468.0, 540.0])
         .with_decorations(false)
         .with_transparent(false)
@@ -495,6 +506,45 @@ pub fn show_settings_viewport(
                                     ui,
                                     "顯示本張圖計時與今日刷圖數（主浮層＋Mini HUD）",
                                     &mut draft.show_map_stats,
+                                );
+                                toggle_option_row(
+                                    ui,
+                                    "開啟 POE2 時自動啟動（登入後背景待命）",
+                                    &mut draft.auto_launch_with_poe2,
+                                );
+                            });
+
+                            dark_section_card(ui, "碑牌／地圖正則", |ui| {
+                                toggle_option_row(
+                                    ui,
+                                    "啟用碑牌正則分頁與 Mini HUD 複製",
+                                    &mut draft.enable_tablet_regex,
+                                );
+                                ui.label(
+                                    RichText::new("預設正則（Mini HUD 與正則分頁會先選這一組）")
+                                        .size(11.5)
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.add_enabled_ui(draft.enable_tablet_regex, |ui| {
+                                    if let Some(id) = preset_combo(
+                                        ui,
+                                        "settings_tablet_regex_preset",
+                                        &draft.tablet_regex_preset,
+                                        ui.available_width(),
+                                        false,
+                                    ) {
+                                        draft.tablet_regex_preset = id;
+                                    }
+                                });
+                                let preview = resolve_tablet_regex_preset(&draft.tablet_regex_preset);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(preview.regex)
+                                            .size(10.5)
+                                            .monospace()
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .wrap(),
                                 );
                             });
 

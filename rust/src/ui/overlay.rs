@@ -7,9 +7,13 @@ use egui::{
     RichText, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand,
 };
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, OverlayTab};
 use crate::services::worker::WorkerStatus;
 use crate::services::zone_watcher::{format_duration_mmss, ZoneKind};
+use crate::ui::tablet_regex_panel::{
+    is_mini_regex_picker_open, paint_overlay_tabs, render_mini_regex_controls,
+    render_mini_regex_picker, render_tablet_regex_panel,
+};
 use crate::ui::theme::{
     css_rgba, header_vector_button, paint_dark_glass_window, paint_glow_switch,
     paint_interactive_glow_bar, paint_resource_card_bg, paint_status_pill, with_alpha,
@@ -21,29 +25,46 @@ use crate::ui::theme::{
 pub const FULL_HUD_WIDTH: f32 = 384.0;
 pub const FULL_HUD_HEIGHT: f32 = 278.0;
 pub const FULL_HUD_STATS_HEIGHT: f32 = 310.0;
+pub const FULL_HUD_TAB_EXTRA: f32 = 34.0;
+pub const FULL_HUD_REGEX_HEIGHT: f32 = 216.0;
 
 pub const MINI_HUD_WIDTH: f32 = 264.0;
 pub const MINI_HUD_STATS_WIDTH: f32 = 352.0;
 pub const MINI_HUD_HEIGHT: f32 = 52.0;
+pub const MINI_HUD_REGEX_WIDTH: f32 = 348.0;
+pub const MINI_HUD_REGEX_STATS_WIDTH: f32 = 436.0;
+pub const MINI_HUD_REGEX_PICKER_HEIGHT: f32 = 148.0;
 
 pub fn target_hud_size(cfg: &AppConfig) -> Vec2 {
+    target_hud_size_ex(cfg, false)
+}
+
+pub fn target_hud_size_ex(cfg: &AppConfig, mini_regex_picker_open: bool) -> Vec2 {
+    let regex_on = cfg.enable_tablet_regex;
     if cfg.mini_hud {
-        Vec2::new(
-            if cfg.show_map_stats {
-                MINI_HUD_STATS_WIDTH
-            } else {
-                MINI_HUD_WIDTH
-            },
-            MINI_HUD_HEIGHT,
-        )
+        let width = match (cfg.show_map_stats, regex_on) {
+            (true, true) => MINI_HUD_REGEX_STATS_WIDTH,
+            (false, true) => MINI_HUD_REGEX_WIDTH,
+            (true, false) => MINI_HUD_STATS_WIDTH,
+            (false, false) => MINI_HUD_WIDTH,
+        };
+        let height = if regex_on && mini_regex_picker_open {
+            MINI_HUD_REGEX_PICKER_HEIGHT
+        } else {
+            MINI_HUD_HEIGHT
+        };
+        Vec2::new(width, height)
+    } else if regex_on && cfg.overlay_tab == OverlayTab::TabletRegex {
+        Vec2::new(FULL_HUD_WIDTH, FULL_HUD_REGEX_HEIGHT)
     } else {
+        let extra = if regex_on { FULL_HUD_TAB_EXTRA } else { 0.0 };
         Vec2::new(
             FULL_HUD_WIDTH,
             if cfg.show_map_stats {
                 FULL_HUD_STATS_HEIGHT
             } else {
                 FULL_HUD_HEIGHT
-            },
+            } + extra,
         )
     }
 }
@@ -64,6 +85,9 @@ pub struct OverlayEvents {
     pub calibrate_life: bool,
     pub calibrate_mana: bool,
     pub quit: bool,
+    pub set_overlay_tab: Option<OverlayTab>,
+    pub set_tablet_regex_preset: Option<String>,
+    pub copy_tablet_regex: Option<String>,
 }
 
 fn flash_strength(last_fire: Option<Instant>) -> f32 {
@@ -139,7 +163,9 @@ pub fn render_overlay(
     toast_msg: Option<&str>,
     last_size: &mut Vec2,
 ) -> OverlayEvents {
-    let target_size = target_hud_size(cfg);
+    let picker_open =
+        cfg.mini_hud && cfg.enable_tablet_regex && is_mini_regex_picker_open(ctx);
+    let target_size = target_hud_size_ex(cfg, picker_open);
     if (*last_size - target_size).length_sq() > 1.0 {
         *last_size = target_size;
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(target_size));
@@ -159,6 +185,7 @@ pub fn render_overlay(
             ctx,
             cfg,
             status,
+            toast_msg,
             status_kind,
             &status_tip,
             heal_flash,
@@ -330,6 +357,28 @@ fn render_full_hud(
                 );
 
                 ui.add_space(12.0);
+
+                if cfg.enable_tablet_regex {
+                    if let Some(tab) = paint_overlay_tabs(ui, cfg.overlay_tab) {
+                        events.set_overlay_tab = Some(tab);
+                    }
+                    ui.add_space(10.0);
+                }
+
+                if cfg.enable_tablet_regex && cfg.overlay_tab == OverlayTab::TabletRegex {
+                    let regex_events = render_tablet_regex_panel(
+                        ui,
+                        &cfg.tablet_regex_preset,
+                        ui.available_height(),
+                    );
+                    if regex_events.set_preset.is_some() {
+                        events.set_tablet_regex_preset = regex_events.set_preset;
+                    }
+                    if regex_events.copy_regex.is_some() {
+                        events.copy_tablet_regex = regex_events.copy_regex;
+                    }
+                    return;
+                }
 
                 let master_opacity = if cfg.master_enabled { 1.0_f32 } else { 0.58_f32 };
                 let life_calibrated = cfg.life_orb_rect.is_some() || cfg.life_orb_rel.is_some();
@@ -579,6 +628,7 @@ fn render_mini_capsule(
     ctx: &Context,
     cfg: &AppConfig,
     status: &WorkerStatus,
+    toast_msg: Option<&str>,
     status_kind: HudStatusKind,
     status_tip: &str,
     heal_flash: f32,
@@ -634,9 +684,15 @@ fn render_mini_capsule(
             let life_calibrated = cfg.life_orb_rect.is_some() || cfg.life_orb_rel.is_some();
             let mana_calibrated = cfg.mana_orb_rect.is_some() || cfg.mana_orb_rel.is_some();
 
-            // 風格 3 單行水平佈局：狀態點 | 雙細條(HP/MP + 數值) | 分隔線 + 精簡統計(59 · 06:55) | 展開按鈕
+            // 風格 3 單行：狀態點 | 雙細條 | 統計 | 正則晶片／複製圖示 | 展開
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
-                ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let picker_open = cfg.enable_tablet_regex && is_mini_regex_picker_open(ui.ctx());
+                let top_h = if picker_open { 36.0 } else { inner.height() };
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), top_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
 
                     // 左側狀態點
@@ -662,11 +718,14 @@ fn render_mini_capsule(
                     ui.painter().circle_filled(dot_r.center(), 3.6, dot_color);
                     dot_resp.on_hover_text(status_tip);
 
-                    // 中間雙細條（計算扣除右側統計與展開按鈕的寬度）
-                    let right_reserve = if cfg.show_map_stats { 114.0 } else { 32.0 };
+                    // 中間雙細條（計算扣除右側統計、正則圖示與展開按鈕的寬度）
+                    let mut right_reserve = if cfg.show_map_stats { 114.0 } else { 32.0 };
+                    if cfg.enable_tablet_regex {
+                        right_reserve += 54.0;
+                    }
                     let bars_w = (ui.available_width() - right_reserve).max(96.0);
                     ui.allocate_ui_with_layout(
-                        Vec2::new(bars_w, inner.height()),
+                        Vec2::new(bars_w, top_h),
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
@@ -694,7 +753,7 @@ fn render_mini_capsule(
                     // 右側：垂直分隔線 + 合併統計（今日張數 · 本圖計時）
                     if cfg.show_map_stats {
                         let (sep_r, _) =
-                            ui.allocate_exact_size(Vec2::new(1.0, inner.height() - 4.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(1.0, top_h - 4.0), Sense::hover());
                         ui.painter().line_segment(
                             [sep_r.center_top(), sep_r.center_bottom()],
                             Stroke::new(1.0_f32, DIVIDER_LINE),
@@ -724,11 +783,33 @@ fn render_mini_capsule(
                         ));
                     }
 
+                    if cfg.enable_tablet_regex {
+                        let regex_events = render_mini_regex_controls(
+                            ui,
+                            &cfg.tablet_regex_preset,
+                            toast_msg,
+                        );
+                        if regex_events.set_preset.is_some() {
+                            events.set_tablet_regex_preset = regex_events.set_preset;
+                        }
+                        if regex_events.copy_regex.is_some() {
+                            events.copy_tablet_regex = regex_events.copy_regex;
+                        }
+                    }
+
                     // 最右側：淺玻璃展開按鈕
                     if header_vector_button(ui, HeaderIconKind::ExpandFull, "展開完整 HUD") {
                         events.toggle_mini_hud = true;
                     }
-                });
+                    },
+                );
+
+                if picker_open {
+                    let picker_events = render_mini_regex_picker(ui, &cfg.tablet_regex_preset);
+                    if picker_events.set_preset.is_some() {
+                        events.set_tablet_regex_preset = picker_events.set_preset;
+                    }
+                }
             });
         });
 
@@ -797,4 +878,42 @@ fn render_mini_bar_line(
         FontId::monospace(10.5),
         col,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::OverlayTab;
+
+    #[test]
+    fn hud_size_grows_for_regex_tab_and_mini_picker() {
+        let mut cfg = AppConfig::default();
+        cfg.enable_tablet_regex = false;
+        cfg.show_map_stats = false;
+        cfg.mini_hud = false;
+        assert_eq!(target_hud_size(&cfg), Vec2::new(FULL_HUD_WIDTH, FULL_HUD_HEIGHT));
+
+        cfg.enable_tablet_regex = true;
+        assert_eq!(
+            target_hud_size(&cfg),
+            Vec2::new(FULL_HUD_WIDTH, FULL_HUD_HEIGHT + FULL_HUD_TAB_EXTRA)
+        );
+
+        cfg.overlay_tab = OverlayTab::TabletRegex;
+        assert_eq!(
+            target_hud_size(&cfg),
+            Vec2::new(FULL_HUD_WIDTH, FULL_HUD_REGEX_HEIGHT)
+        );
+
+        cfg.mini_hud = true;
+        cfg.show_map_stats = true;
+        assert_eq!(
+            target_hud_size(&cfg),
+            Vec2::new(MINI_HUD_REGEX_STATS_WIDTH, MINI_HUD_HEIGHT)
+        );
+        assert_eq!(
+            target_hud_size_ex(&cfg, true),
+            Vec2::new(MINI_HUD_REGEX_STATS_WIDTH, MINI_HUD_REGEX_PICKER_HEIGHT)
+        );
+    }
 }
