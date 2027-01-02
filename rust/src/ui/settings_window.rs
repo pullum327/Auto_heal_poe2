@@ -10,6 +10,11 @@ use egui::{
 };
 
 use crate::config::AppConfig;
+use crate::core::gamepad::{
+    begin_capture, binding_unit, display_binding_label_for, poll_captured_button,
+    resolve_pad_family, status_text, PadFamily,
+};
+use crate::ui::gamepad_panel::{draw_gamepad_settings, PadBindTarget};
 use crate::core::tablet_regex::resolve_tablet_regex_preset;
 use crate::services::worker::WorkerStatus;
 use crate::ui::tablet_regex_panel::preset_combo;
@@ -50,6 +55,8 @@ pub struct SettingsDraft {
     pub enable_tablet_regex: bool,
     pub tablet_regex_preset: String,
     pub auto_launch_with_poe2: bool,
+    pub pad_layout: String,
+    pub pad_bind_target: PadBindTarget,
     pub capturing: Option<CaptureField>,
     pub locate_feedback: String,
     pub log_action_feedback: String,
@@ -77,6 +84,8 @@ impl SettingsDraft {
             enable_tablet_regex: cfg.enable_tablet_regex,
             tablet_regex_preset: cfg.tablet_regex_preset.clone(),
             auto_launch_with_poe2: cfg.auto_launch_with_poe2,
+            pad_layout: cfg.pad_layout.clone(),
+            pad_bind_target: PadBindTarget::Heal,
             capturing: None,
             locate_feedback: String::new(),
             log_action_feedback: String::new(),
@@ -104,6 +113,7 @@ impl SettingsDraft {
         cfg.enable_tablet_regex = self.enable_tablet_regex;
         cfg.tablet_regex_preset = self.tablet_regex_preset.clone();
         cfg.auto_launch_with_poe2 = self.auto_launch_with_poe2;
+        cfg.pad_layout = self.pad_layout.clone();
         cfg.sanitize();
     }
 }
@@ -213,7 +223,7 @@ pub fn show_settings_viewport(
 
     let builder = ViewportBuilder::default()
         .with_title("POE2 Auto Flask — 偏好設定")
-        .with_inner_size([520.0, 760.0])
+        .with_inner_size([520.0, 1040.0])
         .with_min_inner_size([468.0, 540.0])
         .with_decorations(false)
         .with_transparent(false)
@@ -265,6 +275,14 @@ pub fn show_settings_viewport(
                     }
                 }
             });
+            if captured.is_none()
+                && matches!(field, CaptureField::HealKey | CaptureField::ManaKey)
+            {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                if let Some(btn) = poll_captured_button() {
+                    captured = Some(Some(btn.id().to_string()));
+                }
+            }
             if let Some(maybe_key) = captured {
                 if let Some(val) = maybe_key {
                     match field {
@@ -403,6 +421,7 @@ pub fn show_settings_viewport(
                             dark_section_card(ui, "藥水觸發條件", |ui| {
                                 let col_gap = 12.0_f32;
                                 let col_w = (ui.available_width() - col_gap) * 0.5;
+                                let family = resolve_pad_family(&draft.pad_layout);
 
                                 // 第 1 列：補血按鍵 | 補魔按鍵
                                 ui.horizontal(|ui| {
@@ -412,8 +431,12 @@ pub fn show_settings_viewport(
                                             ui,
                                             "補血按鍵",
                                             &draft.heal_key,
+                                            family,
                                             draft.capturing == Some(CaptureField::HealKey),
-                                            || draft.capturing = Some(CaptureField::HealKey),
+                                            || {
+                                                draft.capturing = Some(CaptureField::HealKey);
+                                                begin_capture();
+                                            },
                                         );
                                     });
                                     ui.allocate_ui(Vec2::new(col_w, 28.0), |ui| {
@@ -421,11 +444,49 @@ pub fn show_settings_viewport(
                                             ui,
                                             "補魔按鍵",
                                             &draft.mana_key,
+                                            family,
                                             draft.capturing == Some(CaptureField::ManaKey),
-                                            || draft.capturing = Some(CaptureField::ManaKey),
+                                            || {
+                                                draft.capturing = Some(CaptureField::ManaKey);
+                                                begin_capture();
+                                            },
                                         );
                                     });
                                 });
+                                ui.label(
+                                    RichText::new(status_text(&draft.heal_key, &draft.mana_key))
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                );
+                                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                                let diagram_family = resolve_pad_family(&draft.pad_layout);
+                                if let Some(btn) = draw_gamepad_settings(
+                                    ui,
+                                    &mut draft.pad_layout,
+                                    diagram_family,
+                                    &draft.heal_key,
+                                    &draft.mana_key,
+                                    &mut draft.pad_bind_target,
+                                ) {
+                                    match draft.capturing {
+                                        Some(CaptureField::HealKey) => {
+                                            draft.heal_key = btn.id().to_string();
+                                            draft.capturing = None;
+                                        }
+                                        Some(CaptureField::ManaKey) => {
+                                            draft.mana_key = btn.id().to_string();
+                                            draft.capturing = None;
+                                        }
+                                        _ => match draft.pad_bind_target {
+                                            PadBindTarget::Heal => {
+                                                draft.heal_key = btn.id().to_string();
+                                            }
+                                            PadBindTarget::Mana => {
+                                                draft.mana_key = btn.id().to_string();
+                                            }
+                                        },
+                                    }
+                                }
 
                                 // 第 2 列：補血冷卻 | 補魔冷卻
                                 ui.horizontal(|ui| {
@@ -521,7 +582,7 @@ pub fn show_settings_viewport(
                                     &mut draft.enable_tablet_regex,
                                 );
                                 ui.label(
-                                    RichText::new("預設正則（Mini HUD 與正則分頁會先選這一組）")
+                                    RichText::new("預設正則（點下拉選項即可複製，Mini HUD 與正則分頁會先選這一組）")
                                         .size(11.5)
                                         .color(TEXT_SECONDARY),
                                 );
@@ -746,6 +807,7 @@ fn slot_key_row(
     ui: &mut Ui,
     label: &str,
     current_key: &str,
+    family: PadFamily,
     capturing: bool,
     on_start: impl FnOnce(),
 ) {
@@ -760,21 +822,21 @@ fn slot_key_row(
                     Color32::from_rgba_unmultiplied(59, 130, 246, 36),
                     Stroke::new(1.4_f32, ACCENT_MP),
                     Color32::from_rgb(147, 197, 253),
-                    "按下按鍵…".to_string(),
+                    "鍵或手把…".to_string(),
                 )
             } else if resp.hovered() {
                 (
                     Color32::from_rgb(28, 34, 46),
                     Stroke::new(1.0_f32, ACCENT_MP),
                     TEXT_PRIMARY,
-                    current_key.to_ascii_uppercase(),
+                    display_binding_label_for(current_key, family),
                 )
             } else {
                 (
                     BG_INPUT_SLOT,
                     Stroke::new(1.0_f32, BORDER_CARD),
                     TEXT_PRIMARY,
-                    current_key.to_ascii_uppercase(),
+                    display_binding_label_for(current_key, family),
                 )
             };
 
@@ -792,7 +854,7 @@ fn slot_key_row(
                 p.text(
                     egui::pos2(rect.right() - 8.0, rect.center().y),
                     egui::Align2::RIGHT_CENTER,
-                    "KEY",
+                    binding_unit(current_key),
                     egui::FontId::monospace(10.0),
                     TEXT_MUTED,
                 );

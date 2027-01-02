@@ -191,6 +191,27 @@ mod tests {
     }
 
     #[test]
+    fn resolve_and_sanitize_are_total_and_idempotent() {
+        for preset in TABLET_REGEX_PRESETS {
+            assert_eq!(resolve_tablet_regex_preset(preset.id).id, preset.id);
+            assert_eq!(sanitize_tablet_regex_preset(preset.id), preset.id);
+            assert_eq!(
+                sanitize_tablet_regex_preset(&sanitize_tablet_regex_preset(preset.id)),
+                preset.id
+            );
+            assert_eq!(
+                resolve_tablet_regex_preset(preset.id).regex,
+                preset.regex
+            );
+        }
+        for junk in ["", " ", "OVERSEER", "missing", "map_pack ", "\n"] {
+            let resolved = resolve_tablet_regex_preset(junk);
+            assert!(TABLET_REGEX_PRESETS.iter().any(|p| p.id == resolved.id));
+            assert_eq!(sanitize_tablet_regex_preset(junk), DEFAULT_TABLET_REGEX_PRESET);
+        }
+    }
+
+    #[test]
     fn unknown_preset_falls_back_to_default() {
         assert_eq!(
             sanitize_tablet_regex_preset("not-a-real-id"),

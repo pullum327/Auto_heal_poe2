@@ -1,4 +1,5 @@
 pub mod capture;
+pub mod gamepad;
 pub mod keyboard_sender;
 pub mod orb_detector;
 pub mod orb_locator;

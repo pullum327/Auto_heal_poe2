@@ -44,6 +44,26 @@ impl RgbImage {
             data: out,
         })
     }
+
+    /// 裁切到既有緩衝，避免熱路徑每幀重新配置。
+    #[cfg(test)]
+    pub fn crop_into(&self, x0: u32, y0: u32, w: u32, h: u32, out: &mut RgbImage) -> bool {
+        if w == 0 || h == 0 || x0 >= self.width || y0 >= self.height {
+            return false;
+        }
+        let cw = w.min(self.width - x0);
+        let ch = h.min(self.height - y0);
+        out.width = cw;
+        out.height = ch;
+        out.data.clear();
+        out.data.reserve((cw * ch * 3) as usize);
+        for row in y0..(y0 + ch) {
+            let start = ((row * self.width + x0) * 3) as usize;
+            let end = start + (cw * 3) as usize;
+            out.data.extend_from_slice(&self.data[start..end]);
+        }
+        true
+    }
 }
 
 pub trait ScreenCapture {
@@ -72,6 +92,39 @@ fn bgra_to_rgb(bgra: &[u8], rgb: &mut Vec<u8>) {
         dst[1] = src[1];
         dst[2] = src[0];
     }
+}
+
+fn copy_bgra_subrect_to_rgb(
+    bgra: &[u8],
+    band_w: i32,
+    band_h: i32,
+    local_x: i32,
+    local_y: i32,
+    sw: i32,
+    sh: i32,
+    out: &mut RgbImage,
+) -> Result<(), String> {
+    if sw <= 0 || sh <= 0 || local_x < 0 || local_y < 0 {
+        return Err("取樣帶座標無效".to_string());
+    }
+    if local_x + sw > band_w || local_y + sh > band_h {
+        return Err("取樣帶超出共用擷取範圍".to_string());
+    }
+    out.width = sw as u32;
+    out.height = sh as u32;
+    out.data.resize((sw as usize) * (sh as usize) * 3, 0);
+    for row in 0..sh {
+        let src_row = (((local_y + row) * band_w + local_x) as usize) * 4;
+        let dst_row = (row as usize) * (sw as usize) * 3;
+        for col in 0..sw as usize {
+            let src = src_row + col * 4;
+            let dst = dst_row + col * 3;
+            out.data[dst] = bgra[src + 2];
+            out.data[dst + 1] = bgra[src + 1];
+            out.data[dst + 2] = bgra[src];
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -207,6 +260,63 @@ mod win_impl {
             Ok(())
         }
 
+        fn blit_rect(&mut self, x: i32, y: i32, w: i32, h: i32) -> Result<(), String> {
+            if w <= 0 || h <= 0 {
+                return Err("擷取區域寬高無效".to_string());
+            }
+            let screen_dc = self.ensure_screen_dc()?;
+            let blit_ok = unsafe {
+                self.ensure_dib(screen_dc, w, h)?;
+                BitBlt(self.mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY) != 0
+            };
+            if !blit_ok {
+                self.release_screen_dc();
+                let screen_dc = self.ensure_screen_dc()?;
+                unsafe {
+                    self.ensure_dib(screen_dc, w, h)?;
+                    if BitBlt(self.mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY) == 0 {
+                        return Err("BitBlt 失敗".to_string());
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// 一次 BitBlt 覆蓋生命與魔力取樣帶，只把兩條窄帶轉成 RGB。
+        pub fn grab_band_into_strips(
+            &mut self,
+            band: [i32; 4],
+            life_strip: [i32; 4],
+            life_out: &mut RgbImage,
+            mana_strip: [i32; 4],
+            mana_out: &mut RgbImage,
+        ) -> Result<(), String> {
+            let [bx, by, bw, bh] = band;
+            self.blit_rect(bx, by, bw, bh)?;
+            let pixel_count = (bw as usize) * (bh as usize);
+            let bgra = unsafe { std::slice::from_raw_parts(self.bits, pixel_count * 4) };
+            copy_bgra_subrect_to_rgb(
+                bgra,
+                bw,
+                bh,
+                life_strip[0] - bx,
+                life_strip[1] - by,
+                life_strip[2],
+                life_strip[3],
+                life_out,
+            )?;
+            copy_bgra_subrect_to_rgb(
+                bgra,
+                bw,
+                bh,
+                mana_strip[0] - bx,
+                mana_strip[1] - by,
+                mana_strip[2],
+                mana_strip[3],
+                mana_out,
+            )
+        }
+
         /// 擷取完整多螢幕虛擬桌面，回傳 `(RgbImage, offset_x, offset_y)`。
         pub fn grab_virtual_screen(&mut self) -> Result<(RgbImage, i32, i32), String> {
             unsafe {
@@ -235,25 +345,7 @@ mod win_impl {
             h: i32,
             out: &mut RgbImage,
         ) -> Result<(), String> {
-            if w <= 0 || h <= 0 {
-                return Err("擷取區域寬高無效".to_string());
-            }
-            let screen_dc = self.ensure_screen_dc()?;
-            let blit_ok = unsafe {
-                self.ensure_dib(screen_dc, w, h)?;
-                BitBlt(self.mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY) != 0
-            };
-            if !blit_ok {
-                self.release_screen_dc();
-                let screen_dc = self.ensure_screen_dc()?;
-                unsafe {
-                    self.ensure_dib(screen_dc, w, h)?;
-                    if BitBlt(self.mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY) == 0 {
-                        return Err("BitBlt 失敗".to_string());
-                    }
-                }
-            }
-
+            self.blit_rect(x, y, w, h)?;
             let pixel_count = (w as usize) * (h as usize);
             let bgra = unsafe { std::slice::from_raw_parts(self.bits, pixel_count * 4) };
             bgra_to_rgb(bgra, &mut self.rgb_buf);
@@ -287,11 +379,57 @@ impl WinScreenCapture {
     pub fn grab_virtual_screen(&mut self) -> Result<(RgbImage, i32, i32), String> {
         Err("僅支援 Windows 螢幕擷取".to_string())
     }
+
+    pub fn grab_band_into_strips(
+        &mut self,
+        _band: [i32; 4],
+        _life_strip: [i32; 4],
+        _life_out: &mut RgbImage,
+        _mana_strip: [i32; 4],
+        _mana_out: &mut RgbImage,
+    ) -> Result<(), String> {
+        Err("僅支援 Windows 螢幕擷取".to_string())
+    }
 }
 
 #[cfg(not(windows))]
 impl ScreenCapture for WinScreenCapture {
     fn grab_rect(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) -> Result<RgbImage, String> {
         Err("僅支援 Windows 螢幕擷取".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_into_matches_crop() {
+        let mut img = RgbImage {
+            width: 4,
+            height: 3,
+            data: (0..36).collect(),
+        };
+        let cropped = img.crop(1, 1, 2, 2).unwrap();
+        let mut into = RgbImage::default();
+        assert!(img.crop_into(1, 1, 2, 2, &mut into));
+        assert_eq!(into.width, cropped.width);
+        assert_eq!(into.height, cropped.height);
+        assert_eq!(into.data, cropped.data);
+        let _ = &mut img;
+    }
+
+    #[test]
+    fn bgra_subrect_extracts_only_requested_strip() {
+        // 3x2 BGRA band: each pixel is [B, G, R, A]
+        let bgra = vec![
+            1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, //
+            10, 11, 12, 255, 13, 14, 15, 255, 16, 17, 18, 255,
+        ];
+        let mut out = RgbImage::default();
+        copy_bgra_subrect_to_rgb(&bgra, 3, 2, 1, 0, 2, 2, &mut out).unwrap();
+        assert_eq!(out.width, 2);
+        assert_eq!(out.height, 2);
+        assert_eq!(out.data, vec![6, 5, 4, 9, 8, 7, 15, 14, 13, 18, 17, 16]);
     }
 }

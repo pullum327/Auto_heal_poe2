@@ -1662,11 +1662,12 @@ dependencies = [
 
 [[package]]
 name = "poe2_auto_flask"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "eframe",
  "egui",
  "env_logger",
+ "image",
  "log",
  "serde",
  "serde_json",

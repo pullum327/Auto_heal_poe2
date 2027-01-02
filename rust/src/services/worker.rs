@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use crate::config::{AppConfig, ScreenRect};
 use crate::core::capture::WinScreenCapture;
-use crate::core::keyboard_sender::press_key;
-use crate::core::orb_detector::{relative_to_rect, OrbDetector, OrbType};
+use crate::core::gamepad::press_flask_binding;
+use crate::core::orb_detector::{relative_to_rect, union_screen_rect, OrbDetector, OrbType};
 use crate::core::potion_controller::PotionController;
 use crate::core::window_focus::{
     find_game_client_rect, foreground_game_client_rect, is_game_window_active,
@@ -97,6 +97,30 @@ pub fn build_status(
 
     let blocked = !parts.is_empty();
     (parts.join(" · "), blocked)
+}
+
+fn read_orb_fills(
+    capture: &mut WinScreenCapture,
+    life: &mut OrbDetector,
+    mana: &mut OrbDetector,
+) -> (Option<f64>, Option<f64>) {
+    match (life.strip_screen_rect(), mana.strip_screen_rect()) {
+        (Some(life_strip), Some(mana_strip)) => {
+            let band = union_screen_rect(life_strip, mana_strip);
+            let grabbed = {
+                let life_out = life.strip_buffer_mut();
+                let mana_out = mana.strip_buffer_mut();
+                capture.grab_band_into_strips(band, life_strip, life_out, mana_strip, mana_out)
+            };
+            match grabbed {
+                Ok(()) => (life.analyze_current_strip(), mana.analyze_current_strip()),
+                Err(_) => (life.mark_capture_failed(), mana.mark_capture_failed()),
+            }
+        }
+        (Some(_), None) => (life.read_fill_percent(capture), None),
+        (None, Some(_)) => (None, mana.read_fill_percent(capture)),
+        (None, None) => (None, None),
+    }
 }
 
 fn status_needs_repaint(prev: &WorkerStatus, next: &WorkerStatus) -> bool {
@@ -267,8 +291,7 @@ impl PotionWorker {
                         last_mana_fire,
                     }
                 } else {
-                    let hp = life.read_fill_percent(&mut capture);
-                    let mp = mana.read_fill_percent(&mut capture);
+                    let (hp, mp) = read_orb_fills(&mut capture, &mut life, &mut mana);
                     let (msg, blocked) = build_status(
                         &cached_cfg,
                         life.is_calibrated(),
@@ -301,7 +324,7 @@ impl PotionWorker {
 
                     if heal_ready {
                         if let Some(hp_val) = hp {
-                            if heal_ctrl.should_fire(hp_val) && press_key(&cached_cfg.heal_key) {
+                            if heal_ctrl.should_fire(hp_val) && press_flask_binding(&cached_cfg.heal_key) {
                                 last_heal_fire = Some(Instant::now());
                             }
                         }
@@ -311,7 +334,7 @@ impl PotionWorker {
 
                     if mana_ready {
                         if let Some(mp_val) = mp {
-                            if mana_ctrl.should_fire(mp_val) && press_key(&cached_cfg.mana_key) {
+                            if mana_ctrl.should_fire(mp_val) && press_flask_binding(&cached_cfg.mana_key) {
                                 last_mana_fire = Some(Instant::now());
                             }
                         }

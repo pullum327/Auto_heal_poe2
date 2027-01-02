@@ -66,6 +66,7 @@ pub struct AppConfig {
     pub tablet_regex_preset: String,
     pub overlay_tab: OverlayTab,
     pub auto_launch_with_poe2: bool,
+    pub pad_layout: String,
 }
 
 impl Default for AppConfig {
@@ -106,7 +107,26 @@ impl Default for AppConfig {
             tablet_regex_preset: DEFAULT_TABLET_REGEX_PRESET.to_string(),
             overlay_tab: OverlayTab::Flask,
             auto_launch_with_poe2: false,
+            pad_layout: "auto".to_string(),
         }
+    }
+}
+
+fn sanitize_flask_binding(raw: &str, default: &str) -> String {
+    if raw == " " || raw.trim().eq_ignore_ascii_case("space") {
+        return "space".to_string();
+    }
+    let trimmed = raw.trim();
+    if crate::core::gamepad::is_pad_binding(trimmed) {
+        return crate::core::gamepad::parse_pad_button(trimmed)
+            .map(|btn| btn.id().to_string())
+            .unwrap_or_else(|| default.to_string());
+    }
+    let norm = crate::core::keyboard_sender::normalize_key_name(trimmed);
+    if crate::core::keyboard_sender::key_name_to_vk(&norm).is_some() {
+        norm
+    } else {
+        default.to_string()
     }
 }
 
@@ -138,20 +158,9 @@ impl AppConfig {
         if self.mana_profile_rgb.as_ref().is_some_and(|v| v.len() < 8) {
             self.mana_profile_rgb = None;
         }
-        if self.heal_key.trim().is_empty() {
-            if self.heal_key.contains(' ') {
-                self.heal_key = "space".to_string();
-            } else {
-                self.heal_key = "1".to_string();
-            }
-        }
-        if self.mana_key.trim().is_empty() {
-            if self.mana_key.contains(' ') {
-                self.mana_key = "space".to_string();
-            } else {
-                self.mana_key = "2".to_string();
-            }
-        }
+        self.heal_key = sanitize_flask_binding(&self.heal_key, "1");
+        self.mana_key = sanitize_flask_binding(&self.mana_key, "2");
+        self.pad_layout = crate::core::gamepad::sanitize_pad_layout(&self.pad_layout);
         if self.hotkey_heal_toggle.trim().is_empty() {
             self.hotkey_heal_toggle = "f6".to_string();
         }
@@ -277,6 +286,7 @@ fn parse_config_tolerant(raw_value: &serde_json::Value) -> AppConfig {
     if let Some(v) = de(obj, "tablet_regex_preset") { cfg.tablet_regex_preset = v; }
     if let Some(v) = de(obj, "overlay_tab") { cfg.overlay_tab = v; }
     if let Some(v) = de(obj, "auto_launch_with_poe2") { cfg.auto_launch_with_poe2 = v; }
+    if let Some(v) = de(obj, "pad_layout") { cfg.pad_layout = v; }
 
     cfg
 }
@@ -445,6 +455,22 @@ mod tests {
         cfg.sanitize();
         assert_eq!(cfg.heal_key, "space");
         assert_eq!(cfg.mana_key, "space");
+    }
+
+    #[test]
+    fn test_sanitize_keeps_gamepad_flask_bindings() {
+        let mut cfg = AppConfig::default();
+        cfg.heal_key = "PAD:L1".to_string();
+        cfg.mana_key = "pad:rt".to_string();
+        cfg.pad_layout = "PS5".to_string();
+        cfg.sanitize();
+        assert_eq!(cfg.heal_key, "pad:lb");
+        assert_eq!(cfg.mana_key, "pad:rt");
+        assert_eq!(cfg.pad_layout, "dualsense");
+
+        cfg.heal_key = "not-a-key".to_string();
+        cfg.sanitize();
+        assert_eq!(cfg.heal_key, "1");
     }
 
     #[test]

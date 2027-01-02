@@ -809,6 +809,9 @@ fn render_mini_capsule(
                     if picker_events.set_preset.is_some() {
                         events.set_tablet_regex_preset = picker_events.set_preset;
                     }
+                    if picker_events.copy_regex.is_some() {
+                        events.copy_tablet_regex = picker_events.copy_regex;
+                    }
                 }
             });
         });

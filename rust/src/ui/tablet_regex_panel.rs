@@ -116,7 +116,7 @@ fn paint_regex_chip_grid(ui: &mut Ui, current_preset_id: &str) -> Option<&'stati
             {
                 let preset = &TABLET_REGEX_PRESETS[index];
                 let selected = preset.id == current.id;
-                let tip = format!("{} · {}\n{}", preset.group, preset.label, preset.regex);
+                let tip = format!("{} · {}\n點擊即可複製\n{}", preset.group, preset.label, preset.regex);
                 if mini_picker_chip(ui, tablet_regex_chip_label(preset), selected, &tip) {
                     chosen = Some(preset);
                 }
@@ -175,6 +175,7 @@ pub fn render_mini_regex_picker(ui: &mut Ui, current_preset_id: &str) -> TabletR
     ui.add_space(2.0);
     if let Some(preset) = paint_regex_chip_grid(ui, current_preset_id) {
         events.set_preset = Some(preset.id.to_string());
+        events.copy_regex = Some(preset.regex.to_string());
         set_mini_regex_picker_open(ui.ctx(), false);
     }
     events
@@ -217,12 +218,12 @@ pub fn preset_combo(
                 } else {
                     format!("{} · {}", preset.group, preset.label)
                 };
-                if ui
-                    .selectable_label(preset.id == current.id, text)
-                    .clicked()
-                {
+                let resp = ui.selectable_label(preset.id == current.id, text);
+                if resp.clicked() {
                     chosen = Some(preset.id.to_string());
+                    ui.ctx().copy_text(preset.regex.to_string());
                 }
+                resp.on_hover_text(format!("點擊即可複製\n{}", preset.regex));
             }
         });
     chosen

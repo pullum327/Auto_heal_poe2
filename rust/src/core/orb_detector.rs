@@ -222,6 +222,15 @@ pub fn relative_to_rect(
     [rx, ry, rw, rh]
 }
 
+/// 合併兩個螢幕矩形，供一次 BitBlt 同時覆蓋生命與魔力取樣帶。
+pub fn union_screen_rect(a: ScreenRect, b: ScreenRect) -> ScreenRect {
+    let left = a[0].min(b[0]);
+    let top = a[1].min(b[1]);
+    let right = (a[0] + a[2]).max(b[0] + b[2]);
+    let bottom = (a[1] + a[3]).max(b[1] + b[3]);
+    [left, top, (right - left).max(1), (bottom - top).max(1)]
+}
+
 /// 計算球體垂直取樣窄帶的實際擷取子矩形（只需抓窄條，比抓整顆球快 3~4 倍）。
 pub fn strip_grab_rect(rect: ScreenRect, orb_type: OrbType) -> (ScreenRect, [u32; 3]) {
     let [rx, ry, rw, rh] = rect;
@@ -318,10 +327,31 @@ impl OrbDetector {
         self.anomaly_count == 0 && self.last_raw.is_some()
     }
 
+    pub fn strip_screen_rect(&self) -> Option<ScreenRect> {
+        self.rect.map(|rect| strip_grab_rect(rect, self.orb_type).0)
+    }
+
+    pub fn strip_buffer_mut(&mut self) -> &mut RgbImage {
+        &mut self.strip_img
+    }
+
+    pub fn analyze_current_strip(&mut self) -> Option<f64> {
+        let rect = self.rect?;
+        if self.strip_img.width == 0 || self.strip_img.height == 0 {
+            return self.mark_capture_failed();
+        }
+        self.analyze_strip_image(rect)
+    }
+
+    pub fn mark_capture_failed(&mut self) -> Option<f64> {
+        self.anomaly_count += 1;
+        self.smoothed()
+    }
+
     pub fn read_fill_percent<C: ScreenCapture>(&mut self, capture: &mut C) -> Option<f64> {
         let rect = self.rect?;
         // 僅擷取乾淨垂直窄帶，大幅降低每幀 BitBlt 像素量
-        let (strip_rect, local_cols) = strip_grab_rect(rect, self.orb_type);
+        let (strip_rect, _) = strip_grab_rect(rect, self.orb_type);
         if capture
             .grab_rect_into(
                 strip_rect[0],
@@ -334,10 +364,42 @@ impl OrbDetector {
             || self.strip_img.width == 0
             || self.strip_img.height == 0
         {
-            self.anomaly_count += 1;
-            return self.smoothed();
+            return self.mark_capture_failed();
         }
+        self.analyze_strip_image(rect)
+    }
 
+    /// 從已擷取的共用畫面帶讀取填充比例，避免生命／魔力各做一次 BitBlt。
+    #[cfg(test)]
+    pub fn read_fill_from_band(
+        &mut self,
+        band: &RgbImage,
+        band_rect: ScreenRect,
+    ) -> Option<f64> {
+        let rect = self.rect?;
+        let (strip_rect, _) = strip_grab_rect(rect, self.orb_type);
+        let local_x = strip_rect[0] - band_rect[0];
+        let local_y = strip_rect[1] - band_rect[1];
+        if local_x < 0 || local_y < 0 {
+            return self.mark_capture_failed();
+        }
+        if band.crop_into(
+            local_x as u32,
+            local_y as u32,
+            strip_rect[2] as u32,
+            strip_rect[3] as u32,
+            &mut self.strip_img,
+        ) && self.strip_img.width > 0
+            && self.strip_img.height > 0
+        {
+            self.analyze_strip_image(rect)
+        } else {
+            self.mark_capture_failed()
+        }
+    }
+
+    fn analyze_strip_image(&mut self, rect: ScreenRect) -> Option<f64> {
+        let (_, local_cols) = strip_grab_rect(rect, self.orb_type);
         let raw = self.compute_fill_from_strip(&self.strip_img, rect[2], local_cols);
         self.last_raw = Some(raw);
 
@@ -1006,5 +1068,64 @@ mod tests {
             d_mana.compute_fill(&dark_blue) < 15.0,
             "fallback Mana detector must reject very dark empty shadow"
         );
+    }
+
+    #[test]
+    fn union_screen_rect_covers_both_orbs() {
+        let band = union_screen_rect([10, 20, 30, 40], [100, 18, 20, 44]);
+        assert_eq!(band, [10, 18, 110, 44]);
+    }
+
+    #[test]
+    fn shared_band_read_matches_direct_strip_capture() {
+        let mut canvas = textured_img(360, 140, [20, 20, 22], [28, 22, 22]);
+        for y in 70..140 {
+            for x in 0..120 {
+                canvas.set_pixel(x, y, [190, 32, 28]);
+            }
+            for x in 240..360 {
+                canvas.set_pixel(x, y, [30, 80, 200]);
+            }
+        }
+
+        let mut life_direct = OrbDetector::new(OrbType::Life);
+        let mut mana_direct = OrbDetector::new(OrbType::Mana);
+        life_direct.set_rect(Some([0, 0, 120, 120]));
+        mana_direct.set_rect(Some([240, 0, 120, 120]));
+        let life_strip = life_direct.strip_screen_rect().unwrap();
+        let mana_strip = mana_direct.strip_screen_rect().unwrap();
+        let mut life_cap = FakeCapture {
+            frames: vec![canvas
+                .crop(
+                    life_strip[0] as u32,
+                    life_strip[1] as u32,
+                    life_strip[2] as u32,
+                    life_strip[3] as u32,
+                )
+                .unwrap()],
+            idx: 0,
+        };
+        let mut mana_cap = FakeCapture {
+            frames: vec![canvas
+                .crop(
+                    mana_strip[0] as u32,
+                    mana_strip[1] as u32,
+                    mana_strip[2] as u32,
+                    mana_strip[3] as u32,
+                )
+                .unwrap()],
+            idx: 0,
+        };
+        let hp_direct = life_direct.read_fill_percent(&mut life_cap).unwrap();
+        let mp_direct = mana_direct.read_fill_percent(&mut mana_cap).unwrap();
+
+        let mut life_band = OrbDetector::new(OrbType::Life);
+        let mut mana_band = OrbDetector::new(OrbType::Mana);
+        life_band.set_rect(Some([0, 0, 120, 120]));
+        mana_band.set_rect(Some([240, 0, 120, 120]));
+        let hp_band = life_band.read_fill_from_band(&canvas, [0, 0, 360, 140]).unwrap();
+        let mp_band = mana_band.read_fill_from_band(&canvas, [0, 0, 360, 140]).unwrap();
+        assert!((hp_direct - hp_band).abs() < 1e-6, "hp {hp_direct} vs {hp_band}");
+        assert!((mp_direct - mp_band).abs() < 1e-6, "mp {mp_direct} vs {mp_band}");
     }
 }

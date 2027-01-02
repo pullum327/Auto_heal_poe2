@@ -15,6 +15,7 @@ use eframe::egui;
 use egui::{Vec2, ViewportBuilder, ViewportCommand};
 
 use crate::config::{default_config_path, load_config, save_config, AppConfig};
+use crate::core::gamepad;
 use crate::core::orb_detector::OrbType;
 use crate::core::orb_locator::auto_locate_game_orbs;
 use crate::core::screen_coords::clamp_overlay_pos;
@@ -78,6 +79,7 @@ impl AutoFlaskApp {
             ctx_t.request_repaint();
         });
 
+        gamepad::sync_bridge(&config.heal_key, &config.mana_key);
         let worker = PotionWorker::start(config.clone(), repaint_worker);
         let hotkeys = HotkeyService::start(
             HotkeyBindings {
@@ -138,6 +140,7 @@ impl AutoFlaskApp {
             log::error!("儲存設定失敗: {err}");
         }
         self.worker.apply_config(&self.config);
+        gamepad::sync_bridge(&self.config.heal_key, &self.config.mana_key);
         self.hotkeys.update_if_changed(HotkeyBindings {
             heal: self.config.hotkey_heal_toggle.clone(),
             mana: self.config.hotkey_mana_toggle.clone(),
@@ -509,6 +512,7 @@ impl eframe::App for AutoFlaskApp {
         self.worker.stop();
         self.hotkeys.stop();
         self.tray.stop();
+        gamepad::stop_bridge();
         let _ = save_config(&self.config, &self.config_path);
     }
 }
