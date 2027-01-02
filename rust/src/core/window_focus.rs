@@ -75,8 +75,9 @@ mod win_focus {
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClientRect, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        EnumWindows, GetAncestor, GetClientRect, GetForegroundWindow, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        WindowFromPoint, GA_ROOT,
     };
 
     struct CachedGameWindow {
@@ -159,6 +160,55 @@ mod win_focus {
                 exe_path,
             });
         }
+    }
+
+    unsafe fn current_game_hwnd() -> Option<HWND> {
+        let fg = GetForegroundWindow();
+        if hwnd_matches_game(fg) {
+            return Some(fg);
+        }
+        cached_game_hwnd()
+    }
+
+    unsafe fn hwnd_root(hwnd: HWND) -> HWND {
+        if hwnd.is_null() {
+            return hwnd;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if root.is_null() {
+            hwnd
+        } else {
+            root
+        }
+    }
+
+    /// 白底輸入法候選字窗是獨立頂層視窗。取樣點若打到非 POE2 視窗，代表球體被蓋住。
+    pub fn strip_covered_by_foreign_window(strip: ScreenRect) -> bool {
+        let [x, y, w, h] = strip;
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        unsafe {
+            let Some(game) = current_game_hwnd() else {
+                return false;
+            };
+            let game_root = hwnd_root(game);
+            let xs = [x + w / 4, x + w / 2, x + (w * 3) / 4];
+            let ys = [y + h / 6, y + h / 3, y + h / 2, y + (h * 2) / 3, y + h - 2];
+            for py in ys {
+                for px in xs {
+                    let hit = WindowFromPoint(POINT { x: px, y: py });
+                    if hit.is_null() {
+                        continue;
+                    }
+                    let root = hwnd_root(hit);
+                    if root != game_root && !hwnd_matches_game(root) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     unsafe fn cached_game_hwnd() -> Option<HWND> {
@@ -332,6 +382,7 @@ mod win_focus {
 #[cfg(windows)]
 pub use win_focus::{
     find_game_client_rect, find_game_exe_path, foreground_game_client_rect, is_game_window_active,
+    strip_covered_by_foreign_window,
 };
 
 #[cfg(not(windows))]
@@ -352,6 +403,11 @@ pub fn find_game_client_rect() -> Option<ScreenRect> {
 #[cfg(not(windows))]
 pub fn find_game_exe_path() -> Option<PathBuf> {
     None
+}
+
+#[cfg(not(windows))]
+pub fn strip_covered_by_foreign_window(_strip: ScreenRect) -> bool {
+    false
 }
 
 #[cfg(test)]

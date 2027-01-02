@@ -12,6 +12,7 @@ use crate::core::orb_detector::{relative_to_rect, union_screen_rect, OrbDetector
 use crate::core::potion_controller::PotionController;
 use crate::core::window_focus::{
     find_game_client_rect, foreground_game_client_rect, is_game_window_active,
+    strip_covered_by_foreign_window,
 };
 use crate::services::zone_watcher::{ZoneKind, ZoneWatcher};
 
@@ -291,7 +292,19 @@ impl PotionWorker {
                         last_mana_fire,
                     }
                 } else {
-                    let (hp, mp) = read_orb_fills(&mut capture, &mut life, &mut mana);
+                    let (mut hp, mut mp) = read_orb_fills(&mut capture, &mut life, &mut mana);
+                    let life_covered = life
+                        .strip_screen_rect()
+                        .is_some_and(strip_covered_by_foreign_window);
+                    let mana_covered = mana
+                        .strip_screen_rect()
+                        .is_some_and(strip_covered_by_foreign_window);
+                    if life_covered {
+                        hp = last_published.hp.or(hp);
+                    }
+                    if mana_covered {
+                        mp = last_published.mp.or(mp);
+                    }
                     let (msg, blocked) = build_status(
                         &cached_cfg,
                         life.is_calibrated(),
@@ -309,13 +322,13 @@ impl PotionWorker {
                         cached_cfg.heal_enabled,
                         zone_allowed,
                         &life,
-                    );
+                    ) && !life_covered;
                     let mana_ready = orb_ready_for_trigger(
                         cached_cfg.master_enabled,
                         cached_cfg.mana_enabled,
                         zone_allowed,
                         &mana,
-                    );
+                    ) && !mana_covered;
 
                     if !zone_allowed {
                         heal_ctrl.reset_zero_lock();
